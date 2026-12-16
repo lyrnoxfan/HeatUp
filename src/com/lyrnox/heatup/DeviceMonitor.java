@@ -63,6 +63,7 @@ public final class DeviceMonitor {
         public String sourceFreq = "N/A";
         public String sourceUtil = "N/A";
         public String sourceTemp = "N/A";
+        public String sourceGovernor = "N/A";
         public String modelError = "";
         public String freqError = "";
         public String utilError = "";
@@ -122,6 +123,8 @@ public final class DeviceMonitor {
     public static final class Snapshot {
         public long timestampMs;
         public long sampleIntervalMs;
+        public boolean rootAssistAvailable;
+        public int rootFilesRead;
         public CpuMetric cpu = new CpuMetric();
         public GpuMetric gpu = new GpuMetric();
         public BatteryMetric battery = new BatteryMetric();
@@ -132,6 +135,8 @@ public final class DeviceMonitor {
     private final Context context;
     private final DeviceInspector inspector;
     private final ThermalMonitor thermalMonitor;
+    private final RootFileReader rootReader;
+    private final String[] rootPaths;
     private final File cpuStatFile = new File("/proc/stat");
     private final File batteryDir = new File("/sys/class/power_supply/battery");
 
@@ -142,11 +147,31 @@ public final class DeviceMonitor {
     private long prevPowerNs;
     private boolean wasThrottled;
     private String lastProcStatError = "";
+    private boolean lastProcStatFromRoot;
 
     public DeviceMonitor(Context context) {
         this.context = context.getApplicationContext();
+        RootController.resetRootCache();
         this.inspector = DeviceInspector.inspect();
         this.thermalMonitor = new ThermalMonitor(this.context);
+        this.rootReader = new RootFileReader(this.context);
+        List<String> paths = new ArrayList<String>();
+        paths.add("/proc/stat");
+        paths.add("/proc/loadavg");
+        paths.add("/proc/meminfo");
+        paths.add(batteryDir.getAbsolutePath() + "/current_now");
+        paths.add(batteryDir.getAbsolutePath() + "/voltage_now");
+        paths.add(batteryDir.getAbsolutePath() + "/temp");
+        DeviceInspector.GpuNodes gpu = inspector.gpu;
+        if (gpu != null) {
+            addPath(paths, gpu.freqPath);
+            addPath(paths, gpu.maxFreqPath);
+            addPath(paths, gpu.utilPath);
+            addPath(paths, gpu.tempPath);
+            addPath(paths, gpu.governorPath);
+            addPath(paths, gpu.modelPath);
+        }
+        this.rootPaths = paths.toArray(new String[paths.size()]);
     }
 
     public DeviceInspector getInspector() {
@@ -159,23 +184,68 @@ public final class DeviceMonitor {
         snapshot.timestampMs = System.currentTimeMillis();
         snapshot.sampleIntervalMs = lastSampleNs == 0L ? 0L : (nowNs - lastSampleNs) / 1_000_000L;
         lastSampleNs = nowNs;
+        Map<String, String> rootData = rootReader.readFiles(rootPaths, 3000);
+        snapshot.rootAssistAvailable = rootReader.isAvailable();
+        snapshot.rootFilesRead = rootData.size();
         snapshot.thermal = thermalMonitor.read();
-        sampleCpu(snapshot);
-        sampleGpu(snapshot);
-        sampleBattery(snapshot, nowNs);
-        sampleSystem(snapshot, nowNs);
+        sampleCpu(snapshot, rootData);
+        sampleGpu(snapshot, rootData);
+        sampleBattery(snapshot, nowNs, rootData);
+        sampleSystem(snapshot, nowNs, rootData);
         return snapshot;
     }
 
-    private void sampleCpu(Snapshot snapshot) {
-        Map<Integer, long[]> current = readProcStat();
+    private static void addPath(List<String> paths, String path) {
+        if (path != null && path.length() > 0 && !paths.contains(path)) paths.add(path);
+    }
+
+    private static String rootText(Map<String, String> data, String path) {
+        if (data == null || path == null) return null;
+        String value = data.get(path);
+        if (value == null) return null;
+        value = value.trim();
+        return value.length() == 0 ? null : value;
+    }
+
+    private static String rootTextFull(Map<String, String> data, String path) {
+        if (data == null || path == null) return null;
+        String value = data.get(path);
+        if (value == null || value.trim().length() == 0) return null;
+        return value;
+    }
+
+    private static long parseLongText(String text) {
+        if (text == null) return -1L;
+        try {
+            return Long.parseLong(text.trim());
+        } catch (Throwable ignored) {
+            return -1L;
+        }
+    }
+
+    private static float parseFloatText(String text) {
+        if (text == null) return Float.NaN;
+        String cleaned = text.replace("%", "").trim();
+        String[] parts = cleaned.split("\\s+");
+        if (parts.length == 0) return Float.NaN;
+        try {
+            float value = Float.parseFloat(parts[0]);
+            return (Float.isNaN(value) || Float.isInfinite(value)) ? Float.NaN : value;
+        } catch (Throwable ignored) {
+            return Float.NaN;
+        }
+    }
+
+    private void sampleCpu(Snapshot snapshot, Map<String, String> rootData) {
+        Map<Integer, long[]> current = readProcStat(rootData);
+        String rootSuffix = lastProcStatFromRoot ? " (root)" : "";
         long[] aggregate = current.get(Integer.valueOf(-1));
         if (aggregate != null && prevAggregateStat != null) {
             long dt = aggregate[0] - prevAggregateStat[0];
             long di = aggregate[1] - prevAggregateStat[1];
             if (dt > 0L) {
                 snapshot.cpu.avgUtilPercent = clampPercent((dt - di) * 100f / dt);
-                snapshot.cpu.sourceUtil = "/proc/stat delta";
+                snapshot.cpu.sourceUtil = "/proc/stat delta" + rootSuffix;
             } else {
                 snapshot.cpu.sourceUtil = "N/A (/proc/stat 计数未变化)";
             }
@@ -229,7 +299,7 @@ public final class DeviceMonitor {
                 long di = stat[1] - prev[1];
                 if (dt > 0L) {
                     core.utilPercent = clampPercent((dt - di) * 100f / dt);
-                    core.sourceUtil = "/proc/stat cpu" + i + " delta";
+                    core.sourceUtil = "/proc/stat cpu" + i + " delta" + rootSuffix;
                 } else {
                     core.utilError = "/proc/stat cpu" + i + " 计数未变化";
                     core.sourceUtil = "N/A (" + core.utilError + ")";
@@ -279,7 +349,7 @@ public final class DeviceMonitor {
         }
     }
 
-    private void sampleGpu(Snapshot snapshot) {
+    private void sampleGpu(Snapshot snapshot, Map<String, String> rootData) {
         DeviceInspector.GpuNodes nodes = inspector.gpu;
         GpuMetric gpu = snapshot.gpu;
         if (nodes == null || !nodes.isAvailable()) {
@@ -292,15 +362,31 @@ public final class DeviceMonitor {
             DeviceInspector.TextResult modelResult =
                     DeviceInspector.readTextResult(new File(nodes.modelPath));
             if (modelResult.text.length() > 0) gpu.model = modelResult.text;
-            else gpu.modelError = modelResult.error;
+            else {
+                String rootModel = rootText(rootData, nodes.modelPath);
+                if (rootModel != null) {
+                    gpu.model = rootModel;
+                } else {
+                    gpu.modelError = modelResult.error;
+                }
+            }
         }
         if (nodes.freqPath != null && nodes.freqPath.length() > 0) {
             DeviceInspector.LongResult freqResult =
                     DeviceInspector.readLongResult(new File(nodes.freqPath));
             long raw = freqResult.value;
+            boolean fromRoot = false;
+            if (raw <= 0L) {
+                String rootFreq = rootText(rootData, nodes.freqPath);
+                if (rootFreq != null) {
+                    raw = parseLongText(rootFreq);
+                    fromRoot = raw > 0L;
+                }
+            }
             if (raw > 0L) {
                 gpu.curFreqHz = nodes.kgsl || raw >= 10_000_000L ? raw : raw * 1000L;
-                gpu.sourceFreq = "sysfs:" + nodes.freqPath;
+                gpu.sourceFreq = "sysfs:" + nodes.freqPath + (fromRoot ? " (root)" : "");
+                gpu.freqError = "";
             } else {
                 gpu.freqError = freqResult.error.length() > 0 ? freqResult.error : "无效频率值";
                 gpu.sourceFreq = "N/A (" + gpu.freqError + ")";
@@ -310,6 +396,10 @@ public final class DeviceMonitor {
             DeviceInspector.LongResult maxResult =
                     DeviceInspector.readLongResult(new File(nodes.maxFreqPath));
             long raw = maxResult.value;
+            if (raw <= 0L) {
+                String rootMax = rootText(rootData, nodes.maxFreqPath);
+                if (rootMax != null) raw = parseLongText(rootMax);
+            }
             if (raw > 0L) {
                 gpu.maxFreqHz = nodes.kgsl || raw >= 10_000_000L ? raw : raw * 1000L;
             }
@@ -318,9 +408,21 @@ public final class DeviceMonitor {
             DeviceInspector.FloatResult utilResult =
                     DeviceInspector.readFloatResult(new File(nodes.utilPath));
             float raw = utilResult.value;
+            boolean fromRoot = false;
+            if (Float.isNaN(raw)) {
+                String rootUtil = rootText(rootData, nodes.utilPath);
+                if (rootUtil != null) {
+                    float parsed = parseFloatText(rootUtil);
+                    if (!Float.isNaN(parsed)) {
+                        raw = parsed;
+                        fromRoot = true;
+                    }
+                }
+            }
             if (!Float.isNaN(raw) && raw >= 0f && raw <= 100f) {
                 gpu.utilPercent = raw;
-                gpu.sourceUtil = "sysfs:" + nodes.utilPath;
+                gpu.sourceUtil = "sysfs:" + nodes.utilPath + (fromRoot ? " (root)" : "");
+                gpu.utilError = "";
             } else {
                 gpu.utilError = utilResult.error.length() > 0
                         ? utilResult.error : "利用率超出 0-100: " + raw;
@@ -331,10 +433,22 @@ public final class DeviceMonitor {
             DeviceInspector.FloatResult tempResult =
                     DeviceInspector.readFloatResult(new File(nodes.tempPath));
             float raw = tempResult.value;
+            boolean fromRoot = false;
+            if (Float.isNaN(raw)) {
+                String rootTemp = rootText(rootData, nodes.tempPath);
+                if (rootTemp != null) {
+                    float parsed = parseFloatText(rootTemp);
+                    if (!Float.isNaN(parsed)) {
+                        raw = parsed;
+                        fromRoot = true;
+                    }
+                }
+            }
             float temp = ThermalClassifier.normalizeThermalC(raw);
             if (!Float.isNaN(temp)) {
                 gpu.tempC = temp;
-                gpu.sourceTemp = "sysfs:" + nodes.tempPath;
+                gpu.sourceTemp = "sysfs:" + nodes.tempPath + (fromRoot ? " (root)" : "");
+                gpu.tempError = "";
             } else {
                 gpu.tempError = tempResult.error.length() > 0
                         ? tempResult.error : "无效温度值 raw=" + raw;
@@ -353,8 +467,22 @@ public final class DeviceMonitor {
         if (nodes.governorPath != null && nodes.governorPath.length() > 0) {
             DeviceInspector.TextResult govResult =
                     DeviceInspector.readTextResult(new File(nodes.governorPath));
-            if (govResult.text.length() > 0) gpu.governor = govResult.text;
-            else gpu.governorError = govResult.error;
+            if (govResult.text.length() > 0) {
+                gpu.governor = govResult.text;
+                gpu.sourceGovernor = "sysfs:" + nodes.governorPath;
+                gpu.governorError = "";
+            } else {
+                String rootGov = rootText(rootData, nodes.governorPath);
+                if (rootGov != null) {
+                    gpu.governor = rootGov;
+                    gpu.sourceGovernor = "sysfs:" + nodes.governorPath + " (root)";
+                    gpu.governorError = "";
+                } else {
+                    gpu.governorError = govResult.error;
+                }
+            }
+        } else {
+            gpu.governorError = "未发现 governor 节点";
         }
         int okCount = 0;
         if (gpu.curFreqHz > 0L) okCount++;
@@ -373,7 +501,7 @@ public final class DeviceMonitor {
         }
     }
 
-    private void sampleBattery(Snapshot snapshot, long nowNs) {
+    private void sampleBattery(Snapshot snapshot, long nowNs, Map<String, String> rootData) {
         BatteryMetric b = snapshot.battery;
         ThermalMonitor.Reading thermal = snapshot.thermal;
         if (thermal != null) {
@@ -383,6 +511,19 @@ public final class DeviceMonitor {
                 b.tempError = thermal.batteryReason;
                 if (!"N/A".equals(b.sourceTemp) && b.sourceTemp.length() > 0) {
                     b.sourceTemp = b.sourceTemp + " · " + b.tempError;
+                }
+            }
+        }
+        if (Float.isNaN(b.tempC)) {
+            String batteryTempPath = batteryDir.getAbsolutePath() + "/temp";
+            String rootTemp = rootText(rootData, batteryTempPath);
+            if (rootTemp != null) {
+                float rawTemp = parseFloatText(rootTemp);
+                float normalized = ThermalClassifier.normalizeBatterySysfsC(rawTemp);
+                if (!Float.isNaN(normalized)) {
+                    b.tempC = normalized;
+                    b.sourceTemp = "sysfs:" + batteryTempPath + " (root)";
+                    b.tempError = "";
                 }
             }
         }
@@ -409,9 +550,22 @@ public final class DeviceMonitor {
         DeviceInspector.LongResult voltageResult =
                 DeviceInspector.readLongResult(new File(batteryDir, "voltage_now"));
         long voltageRaw = voltageResult.value;
+        boolean voltageFromRoot = false;
+        if (voltageRaw < 2_500_000L || voltageRaw > 5_500_000L) {
+            String rootVoltage = rootText(rootData, batteryDir.getAbsolutePath() + "/voltage_now");
+            if (rootVoltage != null) {
+                long parsed = parseLongText(rootVoltage);
+                if (parsed >= 2_500_000L && parsed <= 5_500_000L) {
+                    voltageRaw = parsed;
+                    voltageFromRoot = true;
+                }
+            }
+        }
         if (voltageRaw >= 2_500_000L && voltageRaw <= 5_500_000L) {
             b.voltageV = voltageRaw / 1_000_000f;
-            b.sourceVoltage = "sysfs:" + batteryDir.getAbsolutePath() + "/voltage_now (uV)";
+            b.sourceVoltage = "sysfs:" + batteryDir.getAbsolutePath() + "/voltage_now (uV)"
+                    + (voltageFromRoot ? " (root)" : "");
+            b.voltageError = "";
         } else {
             b.voltageError = voltageResult.error.length() > 0
                     ? voltageResult.error : "电压超出范围 raw=" + voltageRaw;
@@ -431,13 +585,26 @@ public final class DeviceMonitor {
         DeviceInspector.FloatResult currentResult =
                 DeviceInspector.readFloatResult(new File(batteryDir, "current_now"));
         float currentRaw = currentResult.value;
+        boolean currentFromRoot = false;
+        if (Float.isNaN(currentRaw)) {
+            String rootCurrent = rootText(rootData, batteryDir.getAbsolutePath() + "/current_now");
+            if (rootCurrent != null) {
+                float parsed = parseFloatText(rootCurrent);
+                if (!Float.isNaN(parsed)) {
+                    currentRaw = parsed;
+                    currentFromRoot = true;
+                }
+            }
+        }
         if (!Float.isNaN(currentRaw)) {
             b.currentUnit = ThermalClassifier.currentUnit(currentRaw);
             b.currentA = ThermalClassifier.normalizeCurrentA(currentRaw);
             if (!Float.isNaN(b.currentA)) {
                 b.currentSign = b.currentA > 0f ? "正：流入电池" : (b.currentA < 0f ? "负：流出电池" : "零");
                 b.sourceCurrent = "sysfs:" + batteryDir.getAbsolutePath() + "/current_now (unit inferred "
-                        + b.currentUnit + ", raw=" + currentRaw + ")";
+                        + b.currentUnit + ", raw=" + currentRaw + ")"
+                        + (currentFromRoot ? " (root)" : "");
+                b.currentError = "";
             } else {
                 b.currentError = "换算后超出范围 raw=" + currentRaw;
                 b.sourceCurrent = "N/A (" + b.currentError + ")";
@@ -479,7 +646,7 @@ public final class DeviceMonitor {
 
     private double energyWh = Double.NaN;
 
-    private void sampleSystem(Snapshot snapshot, long nowNs) {
+    private void sampleSystem(Snapshot snapshot, long nowNs, Map<String, String> rootData) {
         SystemMetric sys = snapshot.system;
         ThermalMonitor.Reading thermal = snapshot.thermal;
         if (thermal != null) {
@@ -496,12 +663,37 @@ public final class DeviceMonitor {
         }
         readMemInfo(sys);
         if (sys.memError.length() > 0) {
+            String rootMem = rootTextFull(rootData, "/proc/meminfo");
+            if (rootMem != null) {
+                SystemMetric parsed = new SystemMetric();
+                String[] lines = rootMem.split("\\r?\\n");
+                for (String line : lines) parseMemInfoLine(line, parsed);
+                if (parsed.memTotalKb > 0L && parsed.memAvailableKb >= 0L) {
+                    sys.memTotalKb = parsed.memTotalKb;
+                    sys.memAvailableKb = parsed.memAvailableKb;
+                    sys.memUsedKb = Math.max(0L, sys.memTotalKb - sys.memAvailableKb);
+                    sys.swapTotalKb = parsed.swapTotalKb;
+                    sys.swapFreeKb = parsed.swapFreeKb;
+                    sys.memError = "";
+                    sys.sourceMem = "/proc/meminfo (root)";
+                }
+            }
+        }
+        if (sys.memError.length() > 0) {
             sys.sourceMem = "N/A (" + sys.memError + ")";
         }
         sys.uptimeMs = SystemClock.elapsedRealtime();
         DeviceInspector.TextResult loadResult =
                 DeviceInspector.readTextResult(new File("/proc/loadavg"));
         String load = loadResult.text;
+        boolean loadFromRoot = false;
+        if (load.length() == 0) {
+            String rootLoad = rootText(rootData, "/proc/loadavg");
+            if (rootLoad != null) {
+                load = rootLoad;
+                loadFromRoot = true;
+            }
+        }
         if (load.length() > 0) {
             String[] parts = load.split("\\s+");
             if (parts.length >= 3) {
@@ -509,6 +701,8 @@ public final class DeviceMonitor {
                     sys.load1 = Double.parseDouble(parts[0]);
                     sys.load5 = Double.parseDouble(parts[1]);
                     sys.load15 = Double.parseDouble(parts[2]);
+                    sys.loadError = "";
+                    if (loadFromRoot) sys.sourceLoad = "/proc/loadavg (root)";
                 } catch (Throwable ignored) {
                     sys.loadError = "解析失败: " + load;
                 }
@@ -560,10 +754,7 @@ public final class DeviceMonitor {
                     continue;
                 }
                 String key = parts[0];
-                if ("MemTotal:".equals(key)) sys.memTotalKb = kb;
-                else if ("MemAvailable:".equals(key)) sys.memAvailableKb = kb;
-                else if ("SwapTotal:".equals(key)) sys.swapTotalKb = kb;
-                else if ("SwapFree:".equals(key)) sys.swapFreeKb = kb;
+                applyMemInfoValue(sys, key, kb);
             }
         } catch (Throwable t) {
             String msg = t.getMessage();
@@ -584,48 +775,42 @@ public final class DeviceMonitor {
         }
     }
 
-    private Map<Integer, long[]> readProcStat() {
+    private static void parseMemInfoLine(String line, SystemMetric sys) {
+        if (line == null) return;
+        String[] parts = line.trim().split("\\s+");
+        if (parts.length < 2) return;
+        long kb;
+        try {
+            kb = Long.parseLong(parts[1]);
+        } catch (Throwable ignored) {
+            return;
+        }
+        applyMemInfoValue(sys, parts[0], kb);
+    }
+
+    private static void applyMemInfoValue(SystemMetric sys, String key, long kb) {
+        if ("MemTotal:".equals(key)) sys.memTotalKb = kb;
+        else if ("MemAvailable:".equals(key)) sys.memAvailableKb = kb;
+        else if ("SwapTotal:".equals(key)) sys.swapTotalKb = kb;
+        else if ("SwapFree:".equals(key)) sys.swapFreeKb = kb;
+    }
+
+    private Map<Integer, long[]> readProcStat(Map<String, String> rootData) {
         Map<Integer, long[]> result = new HashMap<Integer, long[]>();
         lastProcStatError = "";
+        lastProcStatFromRoot = false;
         BufferedReader reader = null;
         try {
             if (!cpuStatFile.exists()) {
                 lastProcStatError = "/proc/stat 不存在";
-                return result;
-            }
-            if (!cpuStatFile.canRead()) {
+            } else if (!cpuStatFile.canRead()) {
                 lastProcStatError = "/proc/stat 无读取权限";
-                return result;
-            }
-            reader = new BufferedReader(new FileReader(cpuStatFile));
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (!line.startsWith("cpu")) continue;
-                String[] parts = line.trim().split("\\s+");
-                if (parts.length < 5) continue;
-                int id;
-                if ("cpu".equals(parts[0])) {
-                    id = -1;
-                } else {
-                    try {
-                        id = Integer.parseInt(parts[0].substring(3));
-                    } catch (Throwable ignored) {
-                        continue;
-                    }
+            } else {
+                reader = new BufferedReader(new FileReader(cpuStatFile));
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    parseProcStatLine(line, result);
                 }
-                long total = 0L;
-                long idle = 0L;
-                for (int i = 1; i < parts.length && i <= 8; i++) {
-                    long value;
-                    try {
-                        value = Long.parseLong(parts[i]);
-                    } catch (Throwable ignored) {
-                        value = 0L;
-                    }
-                    total += value;
-                    if (i == 4 || i == 5) idle += value;
-                }
-                result.put(Integer.valueOf(id), new long[]{total, idle});
             }
             if (result.isEmpty() && lastProcStatError.length() == 0) {
                 lastProcStatError = "/proc/stat 无 cpu 行";
@@ -642,7 +827,52 @@ public final class DeviceMonitor {
                 }
             }
         }
+        if (result.isEmpty() || lastProcStatError.length() > 0) {
+            String rootProc = rootTextFull(rootData, "/proc/stat");
+            if (rootProc != null) {
+                Map<Integer, long[]> parsed = new HashMap<Integer, long[]>();
+                String[] lines = rootProc.split("\\r?\\n");
+                for (String line : lines) parseProcStatLine(line, parsed);
+                if (!parsed.isEmpty()) {
+                    result.clear();
+                    result.putAll(parsed);
+                    lastProcStatError = "";
+                    lastProcStatFromRoot = true;
+                } else if (lastProcStatError.length() == 0) {
+                    lastProcStatError = "/proc/stat (root) 无 cpu 行";
+                }
+            }
+        }
         return result;
+    }
+
+    private static void parseProcStatLine(String line, Map<Integer, long[]> out) {
+        if (line == null || !line.startsWith("cpu")) return;
+        String[] parts = line.trim().split("\\s+");
+        if (parts.length < 5) return;
+        int id;
+        if ("cpu".equals(parts[0])) {
+            id = -1;
+        } else {
+            try {
+                id = Integer.parseInt(parts[0].substring(3));
+            } catch (Throwable ignored) {
+                return;
+            }
+        }
+        long total = 0L;
+        long idle = 0L;
+        for (int i = 1; i < parts.length && i <= 8; i++) {
+            long value;
+            try {
+                value = Long.parseLong(parts[i]);
+            } catch (Throwable ignored) {
+                value = 0L;
+            }
+            total += value;
+            if (i == 4 || i == 5) idle += value;
+        }
+        out.put(Integer.valueOf(id), new long[]{total, idle});
     }
 
     private static boolean readOnline(File cpuDir, int cpu) {

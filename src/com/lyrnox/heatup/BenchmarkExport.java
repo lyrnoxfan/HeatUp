@@ -8,7 +8,7 @@ import java.util.Map;
 
 /** Pure JSON/CSV serialization for benchmark results (JVM-testable). */
 public final class BenchmarkExport {
-    public static final String APP_VERSION = "2.1.0";
+    public static final String APP_VERSION = "2.1.1";
 
     private BenchmarkExport() {
     }

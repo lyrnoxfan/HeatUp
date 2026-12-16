@@ -1,5 +1,21 @@
 # Changelog
 
+## v2.1.1 — 2026-12-16
+
+### Fixed
+
+- 修复 Monitor Mode 在已授予 Root 权限时仍无法读取被 SELinux 限制节点的问题：
+  - 新增 `RootFileReader`：通过一次只读 `su` 批处理读取 `/proc/stat`、`/proc/loadavg`、`/proc/meminfo`、KGSL `gpuclk` / `gpu_busy_percentage` / `temp` / `max_gpuclk`、电池 `current_now` / `voltage_now` / `temp` 等节点，不写入任何系统状态。
+  - CPU 平均/每核利用率、GPU 频率/利用率/温度、电池电流/功率/能量、Load average 在 Root 可用时恢复真实读数，来源标注 `(root)`。
+  - 顶部采样状态显示「Root 增强 N 项」或「非 Root 读取」；未授权时仍显示 N/A 与具体原因。
+  - 设备未暴露 GPU governor 节点时明确显示「未发现 governor 节点」。
+  - Monitor JSON/CSV 导出增加 `rootAssistAvailable` / `rootFilesRead` 字段。
+
+### Testing
+
+- Android 17 真机验证：`root=true files=11`，CPU 利用率 `/proc/stat delta (root)`、GPU 频率/利用率/温度 `(root)`、电池电流/功率、Load average 均恢复真实数值；无 governor 节点的 GPU Governor 保持 N/A 并注明原因。
+- JVM 121 项断言、APK 构建/签名、Root 脚本 34 项安全检查保持通过。
+
 ## v2.1.0 — 2026-12-16
 
 ### Added

@@ -1,4 +1,4 @@
-# 速热 HeatUp v2.1.0
+# 速热 HeatUp v2.1.1
 
 原生 Android 快速升温 / 压力测试工具：统一负载引擎驱动 CPU、GPU、网络、振动、扬声器、闪光灯与高亮屏幕，让手机快速发热；同时提供带来源与失败原因的只读设备监控、多轮中位数性能跑分，以及 JSON / CSV 数据导出。
 
@@ -9,7 +9,7 @@
 - **三档强度 + 自定义强度**：温和（半核 + 轻载）、极速（全核 + GPU 中载）、烤机（双倍线程 + GPU 满载）；负载强度 30%–100% 可调，CPU 以占空比调节，GPU 以 shader 循环数调节。
 - **统一负载引擎**：CPU / GPU / 网络 / 振动 / 扬声器 / 闪光灯全部实现同一 `LoadModule` 状态机（requested / active / error / stopped），单个模块失败不影响其他模块；停止按逆序执行；每次启动使用独立 generation，快速重启不会让旧线程复活或泄漏。
 - **独立模块开关**：CPU、GPU 可单独关闭；网络、振动、强光屏幕、扬声器、闪光灯各自开关。
-- **实时监控**：电池温度仪表盘、温度趋势、CPU/SoC 温度、系统热状态、运行时长、网络流量与限速；新增只读「设备监控」页，展示每核频率/利用率、cluster、GPU、电池电压/电流/功率/能量积分、内存、系统负载、热区列表及每项数据来源，读不到的项显示 N/A 并给出具体原因（如 `/proc/stat 无读取权限`）。
+- **实时监控**：电池温度仪表盘、温度趋势、CPU/SoC 温度、系统热状态、运行时长、网络流量与限速；新增只读「设备监控」页，展示每核频率/利用率、cluster、GPU、电池电压/电流/功率/能量积分、内存、系统负载、热区列表及每项数据来源，读不到的项显示 N/A 并给出具体原因（如 `/proc/stat 无读取权限`）。已授予 Root 时自动启用只读 Root 增强读取，读取被 SELinux 限制的 `/proc/stat`、`/proc/loadavg`、`/proc/meminfo`、KGSL 频率/利用率/温度、电池电流/电压/温度，并在来源中标注 `(root)`。
 - **性能跑分**：CPU 单核 / 多核 / 持续、GPU 三组 EGL 离屏渲染配置（256²/64、512²/128、1024²/256）、内存顺序读写与随机访问、应用私有 cacheDir 存储顺序/随机 IO。支持 1 / 3 / 5 轮测试，输出中位数、最小值、最大值、波动率，并区分初始化耗时与正式测试耗时；不生成综合评分。
 - **数据导出**：跑分结果支持 JSON / CSV 导出；监控历史（最多 600 条）支持 JSON / CSV 导出；通过 Android Storage Access Framework（`ACTION_CREATE_DOCUMENT`）由用户选择保存位置，导出内容包含设备、系统版本、测试时间、单位与数据来源。
 - **自动停止**：最长运行 5 / 10 / 20 分钟或不限；电池温度保护 40–50°C 或关闭；系统热状态达到「严重」自动停止。
@@ -26,7 +26,7 @@
 
 ## 安装
 
-从 [Releases](../../releases) 下载 `HeatUp-v2.1.0.apk` 安装即可。
+从 [Releases](../../releases) 下载 `HeatUp-v2.1.1.apk` 安装即可。
 
 - 包名：`com.lyrnox.heatup`
 - 最低系统：Android 7.0（API 24）
@@ -74,7 +74,7 @@ su -c 'sh tools/root_heater.sh 600'
 
 - 温度：按 `ThermalClassifier` 对 `/sys/class/thermal/thermal_zone*` 的 type 分类（CPU / GPU / SoC / Skin / PMIC / Battery / Unknown / Ignored），跳过 disabled / ignored / 无效值；CPU 温度优先 CPU 类，其次 SoC，不拿任意最高 zone；电池温度优先 BatteryManager sticky intent，其次 sysfs。
 - 单位：热区温度自动识别 m°C / 0.1°C / °C；电池温度按 0.1°C 或 m°C；电流根据量级推断 mA / µA 并换算为 A；电压 µV/mV 换算为 V。
-- 不可读数据：显示 N/A 并给出具体原因，不填占位或伪造数据。Android 17 / ColorOS 上普通应用可能被 SELinux 拒绝读取 `/proc/stat` 与 KGSL `gpuclk` / `gpu_busy_percentage` / `temp`，此时监控页对应项显示 N/A 与原因，GPU 温度回退到可读的热区并标注来源。
+- 不可读数据：显示 N/A 并给出具体原因，不填占位或伪造数据。Android 17 / ColorOS 上普通应用可能被 SELinux 拒绝读取 `/proc/stat` 与 KGSL `gpuclk` / `gpu_busy_percentage` / `temp`；已授予 Root 时监控页通过一次只读 `su` 批处理读取这些节点并在来源标注 `(root)`，未授权时显示 N/A 与原因，GPU 温度回退到可读的热区并标注来源。
 - 独立传感器：热区列表保留每个 zone 的类型、分类、mode、状态、原因、原始值、归一化温度与路径；不合并不同传感器。
 - GPU 状态：`requested` 与 `active` 分离，只有首帧成功渲染且无 GL/EGL 错误后才标记 active；帧计数与 fps 来自真实渲染循环。
 - 网络：`TrafficBudget` 统一预留/提交，多线程下总流量精确不超过 1 GiB 上限；限速使用共享令牌桶；停止会关闭流与连接。
@@ -117,7 +117,7 @@ export ANDROID_SDK_ROOT=/path/to/android-sdk
 ./build.sh
 ```
 
-脚本会优先读取环境变量 `ANDROID_SDK_ROOT` / `ANDROID_HOME`、`BUILD_TOOLS`、`ANDROID_JAR`、`AAPT2`、`JAVA_HOME`；若存在 `/opt/aapt2-new/aapt2-run` 则优先使用它（用于在旧 build-tools 环境中编译 API 36 资源）。构建前会把 `tools/heatup_root.sh` 复制到 `assets/` 并打入 APK。输出文件为 `dist/HeatUp-v2.1.0.apk`。
+脚本会优先读取环境变量 `ANDROID_SDK_ROOT` / `ANDROID_HOME`、`BUILD_TOOLS`、`ANDROID_JAR`、`AAPT2`、`JAVA_HOME`；若存在 `/opt/aapt2-new/aapt2-run` 则优先使用它（用于在旧 build-tools 环境中编译 API 36 资源）。构建前会把 `tools/heatup_root.sh` 复制到 `assets/` 并打入 APK。输出文件为 `dist/HeatUp-v2.1.1.apk`。
 
 重新生成桌面图标：
 
@@ -141,7 +141,8 @@ su -c 'sh /path/to/device_root_test.sh'
 
 ## 已知限制
 
-- 非 Root 应用在部分系统上无法读取 `/proc/stat`、KGSL 频率/利用率/温度、sysfs 电池电流，监控页显示 N/A 与具体原因；不伪造替代值。
+- 非 Root 应用在部分系统上无法读取 `/proc/stat`、KGSL 频率/利用率/温度、sysfs 电池电流，监控页显示 N/A 与具体原因；授予 Root 后自动使用只读 Root 增强读取（来源标注 `(root)`），不伪造替代值。
+- 部分设备内核未暴露 GPU governor 节点（例如本机 `/sys/class/kgsl/kgsl-3d0/devfreq/governor` 不存在），该行仍显示 N/A 并标注“未发现 governor 节点”；这是硬件/内核节点缺失，不是权限问题。
 - 存储跑分使用应用私有 `cacheDir/heatup_bench`，测试结束删除临时文件并清理旧临时文件；随机 IOPS 受文件系统缓存/压缩影响，结果仅用于相同条件下横向比较。
 - Root 模式依赖 KernelSU / Magisk 等 su 授权；首次开启可能弹出授权提示。应用进程被系统强制停止后，下次打开 App 或启动服务会自动恢复遗留 governor/cgroup 状态；若 Root 权限被撤销，恢复会保持 pending 并显示错误，待 Root 恢复后重试。
 - 强光屏幕、扬声器和闪光灯会明显增加耗电与发热；扬声器负载会以最大音量播放低频噪声。

@@ -3,6 +3,26 @@
 审计对象：`https://github.com/lyrnoxfan/HeatUp`，基线提交 `620cbdd`（v1.1.0）。
 本报告按严重级别记录问题、原因、修复与验证；行号指基线版本（`git show 620cbdd:<file>`）。
 
+## v2.1.1 修复：Root 授权后 Monitor 仍显示 N/A
+
+### 问题
+
+Android 17 / ColorOS 上普通应用（即使已获 KernelSU Root 授权）的进程仍运行在 untrusted_app SELinux 域，直接读取 `/proc/stat`、`/proc/loadavg`、KGSL `gpuclk` / `gpu_busy_percentage` / `temp`、`power_supply/battery/current_now` 等节点被拒绝，因此 v2.1.0 Monitor 显示 N/A。Root 权限不会改变应用自身 SELinux 域，必须通过 `su` 子进程读取。
+
+### 修复
+
+- 新增 `RootFileReader`：通过 `RootController.runReadOnly()` 执行单次只读 `su` 批处理（固定路径白名单、单引号转义、不写任何节点），解析 `@@BEGIN/@@END` 标记返回文件内容。
+- `DeviceMonitor` 每轮采样前批量读取受限节点；CPU `/proc/stat`、`/proc/loadavg`、`/proc/meminfo`、GPU 频率/利用率/温度、电池电压/电流/温度优先直接读取，失败时回退 Root 数据，来源标注 `(root)`。
+- `DeviceMonitor` 构造时重置 Root 探测缓存，用户授权后重新打开监控页即可生效；未授权/拒绝时回退 N/A 与原因。
+- Monitor 顶部显示 Root 增强读取状态；GPU governor 节点不存在时明确显示“未发现 governor 节点”。
+- Monitor JSON/CSV 导出增加 Root 增强字段。
+
+### 真机验证
+
+- Android 17 真机日志：`root=true files=11`；第一轮后 `cpuUtil=6.1965814 cpuSrc=/proc/stat delta (root)`；`gpuFreq=1225000000 gpuUtil=85.0 gpuTemp=65.6 gpuSrc=sysfs:/sys/class/kgsl/kgsl-3d0/temp (root)`；`battI=2.088 power=8.786304 load=7.97`；截图显示 GPU 频率 195 MHz / 1225 MHz、利用率 36.0%、温度 39.0°C，来源均标注 `(root)`。
+- 本机无 GPU governor 节点（`/sys/class/kgsl/kgsl-3d0/devfreq/governor` 不存在），Governor 行保持 N/A 并显示“未发现 governor 节点”。
+- JVM 121 项断言通过；Root 脚本 34 项安全检查通过；APK 构建/签名通过。
+
 ## v2.1.0 复审与修复（基线 bfa0849）
 
 ### High / Critical

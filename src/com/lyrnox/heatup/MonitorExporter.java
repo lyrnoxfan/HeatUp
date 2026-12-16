@@ -7,7 +7,7 @@ import java.util.Locale;
 
 /** Serializes monitor history to self-describing JSON or CSV. */
 public final class MonitorExporter {
-    private static final String APP_VERSION = "2.1.0";
+    private static final String APP_VERSION = "2.1.1";
 
     private MonitorExporter() {
     }
@@ -41,6 +41,8 @@ public final class MonitorExporter {
             sb.append("      \"timestampMs\": ").append(s.timestampMs).append(",\n");
             sb.append("      \"timestamp\": ").append(str(iso.format(new Date(s.timestampMs)))).append(",\n");
             sb.append("      \"sampleIntervalMs\": ").append(s.sampleIntervalMs).append(",\n");
+            sb.append("      \"rootAssistAvailable\": ").append(s.rootAssistAvailable)
+                    .append(", \"rootFilesRead\": ").append(s.rootFilesRead).append(",\n");
 
             DeviceMonitor.CpuMetric cpu = s.cpu;
             sb.append("      \"cpu\": {\"avgUtilPercent\": ").append(num(cpu.avgUtilPercent));
@@ -197,6 +199,7 @@ public final class MonitorExporter {
         StringBuilder header = new StringBuilder();
         header.append("timestamp_iso,timestamp_ms,sample_interval_ms,app_version,manufacturer,model,hardware,soc,")
                 .append("android_release,sdk_int,kernel,cores,cpu_avg_util_pct,cpu_util_source,cpu_temp_c,cpu_temp_source,")
+                .append("root_assist,root_files_read,")
                 .append("gpu_freq_hz,gpu_util_pct,gpu_temp_c,gpu_temp_source,battery_temp_c,battery_voltage_v,")
                 .append("battery_current_a,battery_power_w,battery_energy_wh,battery_level_pct,battery_status,")
                 .append("mem_total_kb,mem_used_kb,swap_total_kb,thermal_status,thermal_label,load1,load5,load15,")
@@ -228,6 +231,8 @@ public final class MonitorExporter {
                     .append(csv(cpu.sourceUtil)).append(',')
                     .append(csv(t == null ? "" : numOrEmpty(t.cpuTemp))).append(',')
                     .append(csv(t == null ? "" : t.cpuTempSource)).append(',')
+                    .append(s.rootAssistAvailable).append(',')
+                    .append(s.rootFilesRead).append(',')
                     .append(csv(numOrEmpty(gpu.curFreqHz))).append(',')
                     .append(csv(numOrEmpty(gpu.utilPercent))).append(',')
                     .append(csv(numOrEmpty(gpu.tempC))).append(',')

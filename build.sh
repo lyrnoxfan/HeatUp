@@ -57,7 +57,7 @@ for tool in "$AAPT2" "$ANDROID_JAR" "$ZIPALIGN" "$APKSIGNER"; do
 done
 
 APP_NAME="HeatUp"
-VERSION="2.1.0"
+VERSION="2.1.1"
 BUILD_DIR="$ROOT/build"
 DIST_DIR="$ROOT/dist"
 KEYSTORE="$ROOT/keystore/heatup.p12"

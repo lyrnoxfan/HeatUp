@@ -7,6 +7,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
@@ -281,7 +282,17 @@ public class MonitorActivity extends Activity {
         tvHistory.setText("历史 " + history.size() + " 条（最多 " + MAX_HISTORY + "）");
         SimpleDateFormat fmt = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
         tvUpdated.setText("采样时间 " + fmt.format(new Date(s.timestampMs))
-                + " · 间隔 " + s.sampleIntervalMs + " ms · 只读采集，不施加负载");
+                + " · 间隔 " + s.sampleIntervalMs + " ms · 只读采集，不施加负载 · "
+                + (s.rootAssistAvailable
+                ? "Root 增强 " + s.rootFilesRead + " 项" : "非 Root 读取"));
+        if (history.size() == 1 || history.size() % 5 == 0) {
+            Log.i("HeatUpMonitor", "root=" + s.rootAssistAvailable + " files=" + s.rootFilesRead
+                    + " cpuUtil=" + s.cpu.avgUtilPercent + " cpuSrc=" + s.cpu.sourceUtil
+                    + " gpuFreq=" + s.gpu.curFreqHz + " gpuUtil=" + s.gpu.utilPercent
+                    + " gpuTemp=" + s.gpu.tempC + " gpuSrc=" + s.gpu.sourceTemp
+                    + " battI=" + s.battery.currentA + " power=" + s.battery.powerW
+                    + " load=" + s.system.load1);
+        }
 
         // CPU
         setRow(cpuAvgRows.get(0), pct(s.cpu.avgUtilPercent), "来源: " + s.cpu.sourceUtil);
@@ -330,10 +341,14 @@ public class MonitorActivity extends Activity {
                 "来源: " + sourceWithError(g.sourceFreq, g.freqError));
         setRow(gpuRows.get(2), pct(g.utilPercent), "来源: " + sourceWithError(g.sourceUtil, g.utilError));
         setRow(gpuRows.get(3), temp(g.tempC), "来源: " + sourceWithError(g.sourceTemp, g.tempError));
-        setRow(gpuRows.get(4), g.governor, "来源: " + (monitor.getInspector().gpu.governorPath == null
-                || monitor.getInspector().gpu.governorPath.length() == 0 ? "N/A"
-                : "sysfs:" + monitor.getInspector().gpu.governorPath)
-                + (g.governorError.length() > 0 ? " · " + g.governorError : ""));
+        String govPath = monitor.getInspector().gpu.governorPath;
+        String govSource = g.sourceGovernor != null && g.sourceGovernor.length() > 0
+                && !"N/A".equals(g.sourceGovernor) ? g.sourceGovernor
+                : (govPath == null || govPath.length() == 0 ? "N/A" : "sysfs:" + govPath);
+        if (g.governorError.length() > 0 && !govSource.contains(g.governorError)) {
+            govSource = govSource + " · " + g.governorError;
+        }
+        setRow(gpuRows.get(4), g.governor, "来源: " + govSource);
 
         // Battery
         DeviceMonitor.BatteryMetric b = s.battery;

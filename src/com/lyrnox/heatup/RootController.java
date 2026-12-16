@@ -59,6 +59,22 @@ public final class RootController {
         rootAvailableCache = null;
     }
 
+    /**
+     * Runs a read-only root shell command (used by the monitor to read nodes
+     * blocked for untrusted apps). Returns empty string when root is unavailable
+     * or the command fails; never changes system state.
+     */
+    public String runReadOnly(String command, int timeoutMs) {
+        if (!isRootAvailable()) return "";
+        ProcessResult r = runSu(command, timeoutMs);
+        if (r.timedOut || r.exitCode != 0) {
+            Log.w("HeatUpRoot", "readOnly failed exit=" + r.exitCode + " timedOut=" + r.timedOut
+                    + " durationMs=" + r.durationMs);
+            return "";
+        }
+        return r.output;
+    }
+
     public boolean isRootAvailable() {
         Boolean cached = rootAvailableCache;
         if (cached != null) return cached.booleanValue();
