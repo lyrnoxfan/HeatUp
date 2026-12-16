@@ -70,18 +70,23 @@ public final class DeviceInspector {
     public final GpuNodes gpu;
     public final int cores;
     public final String hardware;
+    public final String manufacturer;
+    public final String model;
     public final String socModel;
     public final String kernelVersion;
     public final String androidRelease;
     public final int sdkInt;
 
     private DeviceInspector(List<CpuPolicy> cpuPolicies, GpuNodes gpu, int cores,
-                            String hardware, String socModel, String kernelVersion,
+                            String hardware, String manufacturer, String model,
+                            String socModel, String kernelVersion,
                             String androidRelease, int sdkInt) {
         this.cpuPolicies = Collections.unmodifiableList(cpuPolicies);
         this.gpu = gpu;
         this.cores = cores;
         this.hardware = hardware;
+        this.manufacturer = manufacturer;
+        this.model = model;
         this.socModel = socModel;
         this.kernelVersion = kernelVersion;
         this.androidRelease = androidRelease;
@@ -100,7 +105,8 @@ public final class DeviceInspector {
         String kernel = readFirstLine(new File("/proc/version"));
         if (kernel.isEmpty()) kernel = safe(System.getProperty("os.version"));
         return new DeviceInspector(policies, gpu, Runtime.getRuntime().availableProcessors(),
-                hardware, soc, kernel, safe(Build.VERSION.RELEASE), Build.VERSION.SDK_INT);
+                hardware, safe(Build.MANUFACTURER), safe(Build.MODEL), soc, kernel,
+                safe(Build.VERSION.RELEASE), Build.VERSION.SDK_INT);
     }
 
     public CpuPolicy findPolicyForCpu(int cpu) {
@@ -250,13 +256,53 @@ public final class DeviceInspector {
     }
 
     public static String readFirstLine(File file) {
+        return readTextResult(file).text;
+    }
+
+    public static final class TextResult {
+        public final String text;
+        public final String error;
+
+        TextResult(String text, String error) {
+            this.text = text == null ? "" : text;
+            this.error = error == null ? "" : error;
+        }
+    }
+
+    public static final class LongResult {
+        public final long value;
+        public final String error;
+
+        LongResult(long value, String error) {
+            this.value = value;
+            this.error = error == null ? "" : error;
+        }
+    }
+
+    public static final class FloatResult {
+        public final float value;
+        public final String error;
+
+        FloatResult(float value, String error) {
+            this.value = value;
+            this.error = error == null ? "" : error;
+        }
+    }
+
+    public static TextResult readTextResult(File file) {
+        if (file == null) return new TextResult("", "路径为空");
+        if (!file.exists()) return new TextResult("", "文件不存在");
+        if (!file.canRead()) return new TextResult("", "无读取权限");
         BufferedReader reader = null;
         try {
             reader = new BufferedReader(new FileReader(file));
             String line = reader.readLine();
-            return line == null ? "" : line.trim();
-        } catch (Throwable ignored) {
-            return "";
+            if (line == null) return new TextResult("", "空文件");
+            return new TextResult(line.trim(), "");
+        } catch (Throwable t) {
+            String msg = t.getMessage();
+            return new TextResult("", "读取失败: " + t.getClass().getSimpleName()
+                    + (msg == null || msg.length() == 0 ? "" : " " + msg));
         } finally {
             if (reader != null) {
                 try {
@@ -268,25 +314,37 @@ public final class DeviceInspector {
     }
 
     public static long readLong(File file) {
-        String text = readFirstLine(file);
-        if (text.length() == 0) return -1L;
+        return readLongResult(file).value;
+    }
+
+    public static LongResult readLongResult(File file) {
+        TextResult r = readTextResult(file);
+        if (r.error.length() > 0) return new LongResult(-1L, r.error);
         try {
-            return Long.parseLong(text.trim());
+            return new LongResult(Long.parseLong(r.text.trim()), "");
         } catch (Throwable ignored) {
-            return -1L;
+            return new LongResult(-1L, "解析失败: " + r.text);
         }
     }
 
     public static float readFloat(File file) {
-        String text = readFirstLine(file);
-        if (text.length() == 0) return Float.NaN;
-        text = text.replace("%", "").trim();
+        return readFloatResult(file).value;
+    }
+
+    public static FloatResult readFloatResult(File file) {
+        TextResult r = readTextResult(file);
+        if (r.error.length() > 0) return new FloatResult(Float.NaN, r.error);
+        String text = r.text.replace("%", "").trim();
         String[] parts = text.split("\\s+");
-        if (parts.length == 0) return Float.NaN;
+        if (parts.length == 0) return new FloatResult(Float.NaN, "空值");
         try {
-            return Float.parseFloat(parts[0]);
+            float value = Float.parseFloat(parts[0]);
+            if (Float.isNaN(value) || Float.isInfinite(value)) {
+                return new FloatResult(Float.NaN, "无效数值: " + r.text);
+            }
+            return new FloatResult(value, "");
         } catch (Throwable ignored) {
-            return Float.NaN;
+            return new FloatResult(Float.NaN, "解析失败: " + r.text);
         }
     }
 

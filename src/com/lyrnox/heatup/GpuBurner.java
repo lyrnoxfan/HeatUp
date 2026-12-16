@@ -68,6 +68,9 @@ public final class GpuBurner implements LoadModule {
     public void start() {
         stopInternal(true);
         if (thread != null && thread.isAlive()) {
+            requested = true;
+            running = false;
+            active = false;
             error = "GPU 线程未退出";
             return;
         }
@@ -107,6 +110,7 @@ public final class GpuBurner implements LoadModule {
             if (!EGL14.eglInitialize(display, version, 0, version, 1)) {
                 throw new RuntimeException("eglInitialize failed");
             }
+            checkEglError("eglInitialize");
             int[] configAttribs = new int[]{
                     EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
                     EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
@@ -122,6 +126,7 @@ public final class GpuBurner implements LoadModule {
                     || configCount[0] <= 0) {
                 throw new RuntimeException("eglChooseConfig failed");
             }
+            checkEglError("eglChooseConfig");
             int[] contextAttribs = new int[]{
                     EGL14.EGL_CONTEXT_CLIENT_VERSION, 2,
                     EGL14.EGL_NONE
@@ -130,6 +135,7 @@ public final class GpuBurner implements LoadModule {
             if (context == null || context == EGL14.EGL_NO_CONTEXT) {
                 throw new RuntimeException("eglCreateContext failed");
             }
+            checkEglError("eglCreateContext");
             int s = size;
             int[] surfaceAttribs = new int[]{
                     EGL14.EGL_WIDTH, s,
@@ -140,9 +146,11 @@ public final class GpuBurner implements LoadModule {
             if (surface == null || surface == EGL14.EGL_NO_SURFACE) {
                 throw new RuntimeException("eglCreatePbufferSurface failed");
             }
+            checkEglError("eglCreatePbufferSurface");
             if (!EGL14.eglMakeCurrent(display, surface, surface, context)) {
                 throw new RuntimeException("eglMakeCurrent failed");
             }
+            checkEglError("eglMakeCurrent");
             try {
                 EGL14.eglSwapInterval(display, 0);
             } catch (Throwable ignored) {
@@ -214,7 +222,13 @@ public final class GpuBurner implements LoadModule {
                 }
                 lastFrameNs = now;
                 frameCount = ++frame;
-                EGL14.eglSwapBuffers(display, surface);
+                if (!EGL14.eglSwapBuffers(display, surface)) {
+                    int eglError = EGL14.eglGetError();
+                    if (eglError != EGL14.EGL_SUCCESS) {
+                        throw new RuntimeException("eglSwapBuffers error 0x"
+                                + Integer.toHexString(eglError));
+                    }
+                }
                 previousFrameEnd = System.nanoTime();
             }
         } catch (Throwable t) {
@@ -265,6 +279,13 @@ public final class GpuBurner implements LoadModule {
                 if (!running) return;
             }
             remaining -= chunk;
+        }
+    }
+
+    private static void checkEglError(String operation) {
+        int error = EGL14.eglGetError();
+        if (error != EGL14.EGL_SUCCESS) {
+            throw new RuntimeException(operation + " EGL error 0x" + Integer.toHexString(error));
         }
     }
 
@@ -332,10 +353,11 @@ public final class GpuBurner implements LoadModule {
 
     @Override
     public String getState() {
+        if (!requested) return STATE_STOPPED;
         if (requested && running && active) return STATE_RUNNING;
         if (requested && running) return STATE_STARTING;
         if (error != null && error.length() > 0) return STATE_ERROR;
-        return STATE_STOPPED;
+        return STATE_STARTING;
     }
 
     @Override
@@ -348,7 +370,7 @@ public final class GpuBurner implements LoadModule {
         if (active) {
             return String.format(Locale.US, "%d² × %d · %.1f fps", size, loops, getFps());
         }
-        if (error != null && error.length() > 0) {
+        if (requested && error != null && error.length() > 0) {
             return "不可用: " + error;
         }
         if (running) return "启动中";

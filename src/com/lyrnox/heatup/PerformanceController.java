@@ -26,23 +26,24 @@ public final class PerformanceController {
     }
 
     public synchronized RootController.Result restore() {
-        if (!active && !RootStateManager.isActive(context)) {
+        if (!active && !RootStateManager.needsRecovery(context)) {
             lastResult = new RootController.Result(true, true, "未启用", "");
             return lastResult;
         }
         RootController.Result r = root.restore();
         lastResult = r;
-        active = false;
+        // Keep active=true on failure so a later retry still attempts recovery.
+        active = !r.success;
         return r;
     }
 
     public synchronized RootController.Result recoverIfNeeded() {
-        if (!RootStateManager.isActive(context)) {
+        if (!RootStateManager.needsRecovery(context)) {
             return new RootController.Result(true, true, "无遗留状态", "");
         }
         RootController.Result r = root.recover();
         lastResult = r;
-        active = false;
+        active = !r.success;
         return r;
     }
 

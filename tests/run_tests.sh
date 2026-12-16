@@ -15,12 +15,17 @@ rm -rf "$OUT"
 mkdir -p "$OUT"
 
 echo "[1/3] Shell syntax check..."
-for f in tools/*.sh tests/run_tests.sh build.sh; do
+for f in tools/*.sh tests/run_tests.sh tests/device_root_test.sh build.sh; do
   if [ "${f##*.}" = "sh" ] && [ "$f" != "build.sh" ]; then
     sh -n "$f"
   fi
 done
 bash -n build.sh
+if grep -v '^[[:space:]]*#' tools/heatup_root.sh tools/root_*.sh \
+    | grep -qE 'thermal-engine|thermal-hal|thermal_zone|cooling_device|pwrlevel|throttling'; then
+  echo "FAIL: forbidden thermal control command found in root scripts" >&2
+  exit 1
+fi
 echo "shell syntax OK"
 
 echo "[2/3] Compile pure Java core + tests..."
@@ -33,7 +38,18 @@ javac -encoding UTF-8 -d "$OUT" \
   src/com/lyrnox/heatup/NetworkBurner.java \
   src/com/lyrnox/heatup/CpuBurner.java \
   src/com/lyrnox/heatup/ThermalClassifier.java \
+  src/com/lyrnox/heatup/BenchmarkStats.java \
+  src/com/lyrnox/heatup/BenchmarkResult.java \
+  src/com/lyrnox/heatup/BenchmarkExport.java \
   tests/HeatUpCoreTest.java
 
 echo "[3/3] Run core tests..."
 java --add-modules jdk.httpserver -cp "$OUT" com.lyrnox.heatup.HeatUpCoreTest
+python3 - <<'PY'
+import csv, json
+json.load(open('build/test-classes/bench_export.json', encoding='utf-8'))
+rows = list(csv.reader(open('build/test-classes/bench_export.csv', encoding='utf-8', newline='')))
+assert len(rows) == 3, rows
+assert rows[0][0] == 'timestamp_iso' and rows[0][2] == 'app_version'
+print('JSON/CSV export validation OK')
+PY

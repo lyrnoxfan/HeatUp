@@ -5,14 +5,16 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class CpuBurner implements LoadModule {
     private static final long WORK_BURST_NS = 8_000_000L;
 
+    private final AtomicLong generation = new AtomicLong(0L);
+    private final AtomicLong workUnits = new AtomicLong(0L);
     private volatile boolean requested;
     private volatile boolean running;
+    private volatile boolean active;
     private volatile int threadCount = 1;
     private volatile int dutyPercent = 100;
     private volatile String error = "";
+    private volatile double sinkGuard;
     private Thread[] threads;
-    private double sink;
-    private final AtomicLong workUnits = new AtomicLong(0L);
 
     public void configure(LoadSettings settings) {
         int cores = Math.max(1, Runtime.getRuntime().availableProcessors());
@@ -21,12 +23,14 @@ public final class CpuBurner implements LoadModule {
     }
 
     @Override
-    public void start() {
+    public synchronized void start() {
         stop();
         requested = true;
         error = "";
+        active = false;
         running = true;
         workUnits.set(0L);
+        final long gen = generation.incrementAndGet();
         final int n = Math.max(1, threadCount);
         final int duty = Math.max(5, Math.min(100, dutyPercent));
         Thread[] created = new Thread[n];
@@ -36,7 +40,7 @@ public final class CpuBurner implements LoadModule {
                 Thread thread = new Thread(new Runnable() {
                     @Override
                     public void run() {
-                        burn(id, duty);
+                        burn(gen, id, duty);
                     }
                 }, "HeatCpu-" + i);
                 thread.setDaemon(true);
@@ -44,17 +48,30 @@ public final class CpuBurner implements LoadModule {
                 created[i] = thread;
             }
             threads = created;
+            int started = 0;
             for (Thread thread : created) {
                 thread.start();
+                started++;
             }
+            active = started == n;
         } catch (Throwable t) {
             error = t.getClass().getSimpleName() + ": " + String.valueOf(t.getMessage());
             running = false;
+            active = false;
+            generation.incrementAndGet();
+            for (Thread thread : created) {
+                if (thread != null) {
+                    try {
+                        thread.interrupt();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
             threads = null;
         }
     }
 
-    private void burn(int id, int duty) {
+    private void burn(long gen, int id, int duty) {
         double x = 0.123456 + id * 0.017;
         double y = 0.654321 + id * 0.013;
         double acc = 0.0;
@@ -65,7 +82,7 @@ public final class CpuBurner implements LoadModule {
             idleNs = Math.max(0L, Math.min(idleNs, 500_000_000L));
         }
         try {
-            while (running) {
+            while (running && generation.get() == gen) {
                 long workEnd = System.nanoTime() + WORK_BURST_NS;
                 do {
                     for (int i = 0; i < 2048; i++) {
@@ -77,35 +94,37 @@ public final class CpuBurner implements LoadModule {
                         x += 0.000001;
                         localUnits++;
                     }
-                } while (running && System.nanoTime() < workEnd);
-                sink += acc;
+                } while (running && generation.get() == gen && System.nanoTime() < workEnd);
                 if (localUnits >= 65536L) {
                     workUnits.addAndGet(localUnits);
                     localUnits = 0L;
                 }
-                if (!running) break;
+                if (!running || generation.get() != gen) break;
                 if (idleNs > 0L) {
                     long ms = idleNs / 1_000_000L;
                     int ns = (int) (idleNs % 1_000_000L);
                     try {
                         Thread.sleep(ms, ns);
                     } catch (InterruptedException e) {
-                        if (!running) break;
+                        if (!running || generation.get() != gen) break;
                     }
                 }
             }
         } finally {
-            sink += x + y + acc;
+            sinkGuard = acc + x + y;
             if (localUnits > 0L) workUnits.addAndGet(localUnits);
         }
     }
 
     @Override
-    public void stop() {
+    public synchronized void stop() {
+        requested = false;
         running = false;
+        active = false;
+        generation.incrementAndGet();
+        error = "";
         Thread[] current = threads;
         threads = null;
-        requested = false;
         if (current == null) return;
         for (Thread thread : current) {
             if (thread != null) thread.interrupt();
@@ -131,7 +150,7 @@ public final class CpuBurner implements LoadModule {
 
     @Override
     public boolean isRunning() {
-        return running;
+        return running && active;
     }
 
     @Override
@@ -141,8 +160,9 @@ public final class CpuBurner implements LoadModule {
 
     @Override
     public String getState() {
-        if (running) return STATE_RUNNING;
-        if (error != null && error.length() > 0) return STATE_ERROR;
+        if (requested && running && active) return STATE_RUNNING;
+        if (requested && error != null && error.length() > 0) return STATE_ERROR;
+        if (requested) return STATE_STARTING;
         return STATE_STOPPED;
     }
 
@@ -153,6 +173,8 @@ public final class CpuBurner implements LoadModule {
 
     @Override
     public String getSummary() {
+        if (error != null && error.length() > 0) return "错误: " + error;
+        if (!requested) return "停止";
         return "CPU ×" + threadCount + " · " + dutyPercent + "%";
     }
 

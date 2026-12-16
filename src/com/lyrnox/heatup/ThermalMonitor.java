@@ -22,6 +22,7 @@ public final class ThermalMonitor {
     public static final class Reading {
         public float batteryTemp = Float.NaN;
         public String batterySource = "N/A";
+        public String batteryReason = "N/A";
         public float cpuTemp = Float.NaN;
         public String cpuTempSource = "N/A";
         public float gpuTemp = Float.NaN;
@@ -54,6 +55,7 @@ public final class ThermalMonitor {
         File zoneDir;
         File tempFile;
         String type;
+        String typeError;
     }
 
     private final Context context;
@@ -61,6 +63,7 @@ public final class ThermalMonitor {
     private final List<Zone> zones = new ArrayList<Zone>();
     private final List<ThermalSensor> cachedSensors = new ArrayList<ThermalSensor>();
     private volatile boolean zonesScanned;
+    private long lastScanMs;
 
     public ThermalMonitor(Context context) {
         this.context = context.getApplicationContext();
@@ -72,6 +75,7 @@ public final class ThermalMonitor {
             zones.clear();
             cachedSensors.clear();
             zonesScanned = false;
+            lastScanMs = 0L;
         }
         scanZones();
     }
@@ -101,6 +105,7 @@ public final class ThermalMonitor {
                     if (!Float.isNaN(value)) {
                         r.batteryTemp = value;
                         r.batterySource = "BatteryManager.EXTRA_TEMPERATURE";
+                        r.batteryReason = "";
                         return;
                     }
                 }
@@ -119,12 +124,14 @@ public final class ThermalMonitor {
                 if (!Float.isNaN(value)) {
                     r.batteryTemp = value;
                     r.batterySource = "sysfs:" + path;
+                    r.batteryReason = "";
                     return;
                 }
             }
         }
         r.batteryTemp = Float.NaN;
         r.batterySource = "N/A";
+        r.batteryReason = "无可用电池温度源";
     }
 
     private void readSensors(Reading r) {
@@ -137,26 +144,34 @@ public final class ThermalMonitor {
         for (Zone zone : snapshot) {
             String type = zone.type == null ? "" : zone.type.trim();
             String category = ThermalClassifier.classify(type);
-            String mode = readFirstLine(new File(zone.zoneDir, "mode"));
-            if (mode.length() == 0) mode = "unknown";
-            boolean readable = zone.tempFile != null && zone.tempFile.exists() && zone.tempFile.canRead();
-            float raw = readable ? readRaw(zone.tempFile) : Float.NaN;
+            DeviceInspector.TextResult modeResult = DeviceInspector.readTextResult(new File(zone.zoneDir, "mode"));
+            String mode = modeResult.text.length() == 0 ? "unknown" : modeResult.text;
+            DeviceInspector.FloatResult tempResult = zone.tempFile == null
+                    ? new DeviceInspector.FloatResult(Float.NaN, "temp 文件不存在")
+                    : DeviceInspector.readFloatResult(zone.tempFile);
+            boolean readable = tempResult.error.length() == 0;
+            float raw = tempResult.value;
             String status;
+            String reason = "";
             float tempC = Float.NaN;
             if (ThermalClassifier.CAT_IGNORED.equals(category)) {
                 status = "ignored";
+                reason = "阈值/控制节点，不参与温度汇总";
             } else if (!readable || Float.isNaN(raw)) {
                 status = "unreadable";
+                reason = tempResult.error.length() > 0 ? tempResult.error : "读取或解析失败";
             } else if ("disabled".equalsIgnoreCase(mode)) {
                 status = "disabled";
+                reason = "mode=disabled";
             } else {
                 tempC = ThermalClassifier.normalizeThermalC(raw);
                 status = Float.isNaN(tempC) ? "invalid" : "ok";
+                if (Float.isNaN(tempC)) reason = "无效温度值 raw=" + raw;
             }
             String source = "sysfs:" + (zone.tempFile == null ? zone.zoneDir.getAbsolutePath() : zone.tempFile.getAbsolutePath());
             sensors.add(new ThermalSensor(zone.id, zone.zoneDir.getAbsolutePath(),
                     zone.tempFile == null ? "" : zone.tempFile.getAbsolutePath(),
-                    type, category, mode, readable, status, raw, tempC, source));
+                    type, category, mode, readable, status, raw, tempC, source, reason));
         }
         synchronized (cachedSensors) {
             cachedSensors.clear();
@@ -231,14 +246,18 @@ public final class ThermalMonitor {
     }
 
     private void scanZones() {
-        if (zonesScanned) return;
+        long now = System.currentTimeMillis();
+        if (zonesScanned && now - lastScanMs < 30000L) return;
         synchronized (zones) {
-            if (zonesScanned) return;
-            zonesScanned = true;
+            if (zonesScanned && now - lastScanMs < 30000L) return;
             try {
                 File dir = new File("/sys/class/thermal");
                 File[] children = dir.listFiles();
-                if (children == null) return;
+                if (children == null) {
+                    zonesScanned = true;
+                    lastScanMs = now;
+                    return;
+                }
                 List<File> sorted = new ArrayList<File>();
                 Collections.addAll(sorted, children);
                 Collections.sort(sorted, new java.util.Comparator<File>() {
@@ -247,16 +266,26 @@ public final class ThermalMonitor {
                         return zoneNumber(a.getName()) - zoneNumber(b.getName());
                     }
                 });
+                List<Zone> discovered = new ArrayList<Zone>();
                 for (File child : sorted) {
                     if (child == null || !child.getName().startsWith("thermal_zone")) continue;
                     Zone zone = new Zone();
                     zone.id = child.getName();
                     zone.zoneDir = child;
                     zone.tempFile = new File(child, "temp");
-                    zone.type = readFirstLine(new File(child, "type"));
-                    zones.add(zone);
+                    DeviceInspector.TextResult typeResult =
+                            DeviceInspector.readTextResult(new File(child, "type"));
+                    zone.type = typeResult.text;
+                    zone.typeError = typeResult.error;
+                    discovered.add(zone);
                 }
+                zones.clear();
+                zones.addAll(discovered);
+                zonesScanned = true;
+                lastScanMs = now;
             } catch (Throwable ignored) {
+                zonesScanned = true;
+                lastScanMs = now;
             }
         }
     }

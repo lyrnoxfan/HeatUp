@@ -1,5 +1,51 @@
 # Changelog
 
+## v2.1.0 — 2026-12-16
+
+### Added
+
+- Benchmark 多轮测试（1 / 3 / 5 轮）与中位数、最小值、最大值、波动率统计；初始化耗时与正式测试耗时分离。
+- Benchmark / Monitor 历史 JSON、CSV 导出，使用 Android Storage Access Framework 由用户选择保存位置；导出内容包含设备、系统版本、时间、单位与来源。
+- Monitor 历史记录（最多 600 条）、导出按钮、每项读取失败的具体原因（文件不存在、无读取权限、解析失败、无效值等）。
+- `BenchmarkStats`、`BenchmarkResult`、`BenchmarkExport`、`MonitorExporter` 与对应 JVM 导出校验。
+- Root 状态：pending/active 持久化（同步 commit）、最后错误与操作记录、`tvRootStatus` 状态行、Root 命令锁重试、恢复失败保留状态文件。
+- 设备 Root 测试扩展为 34 项检查：状态文件权限、重复 apply、幂等 restore、recover、陈旧锁/PID 复用、活跃锁并发、损坏状态文件保留、非法 PID、临时文件清理、温控快照不变。
+
+### Changed
+
+- `heatup_root.sh` v2.1.0：锁归属校验（不再误删他人锁）、PID+命令+时间陈旧检测、状态/pointer 原子写入、状态行路径/值校验、恢复失败保留状态、apply 前恢复失败拒绝覆盖、cgroup 修改前记录状态。
+- `RootStateManager` 全部使用同步 `commit()`；`RecoveryManager` 根据 pending/active 恢复；`PerformanceController` 失败时保持重试标记。
+- `HeatService` 修复快速停止/启动竞态：cleanup 不误停新会话、不误释放新会话 WakeLock、不误覆盖状态；Root 锁竞争时短暂重试。
+- `CpuBurner`、`NetworkBurner` 使用 generation 隔离旧线程，快速重启不复活旧线程、不泄漏；状态区分 starting / running / error / stopped。
+- `SpeakerBurner` 资源锁保护、pump 失败自动释放 AudioTrack 并恢复音量；`TorchBurner` 使用 TorchCallback 跟踪真实状态；`VibeBurner` 停止清理错误状态。
+- `DeviceMonitor` 每项指标保留来源与错误原因；cluster governor 每次采样重新读取；Thermal Zone 每 30 秒重新扫描；无效/NaN 数据过滤。
+- `BenchmarkEngine` CPU 每秒曲线修复为实时累积；存储测试使用私有 `cacheDir/heatup_bench`，运行前清理旧文件、结束自动删除；GPU EGL 错误检查与资源释放增强。
+- 版本号升级至 versionCode 4 / versionName 2.1.0，目标 API 36。
+
+### Fixed
+
+- 修复 Root 脚本未持有锁时仍删除锁目录、导致并发操作互相覆盖的问题。
+- 修复恢复失败仍删除状态文件、导致恢复依据丢失的问题；损坏状态文件现在保留并返回非零。
+- 修复 pointer 非原子写入、状态文件路径缺少校验、cgroup 部分修改未记录的问题。
+- 修复 `RecoveryManager` 在 prefs 未标记 active 时跳过遗留状态恢复的问题；崩溃/强杀后重启服务可恢复 governor。
+- 修复 `CpuBurner` / `NetworkBurner` 快速 stop/start 时旧线程因共享 running 标志复活的问题。
+- 修复 `SpeakerBurner` pump 异常后音量与 AudioTrack 未恢复的问题。
+- 修复 `HeatService` 快速 stop/start 时 cleanupDone 竞态导致新会话无法清理、stopUi 误停新会话、旧 cleanup 释放新 WakeLock 的问题。
+- 修复 CPU Benchmark 每秒曲线在轮次结束前一直为 0 的问题（真机测试发现）。
+- 修复 Benchmark 初始化耗时显示精度不足、结果文本重复字段、存储测试变量作用域问题。
+- 修复 Monitor 首次/失败时缺少原因、GPU 部分可读状态不准确、过期 governor、电池能量无有效功率时显示 0 的问题。
+
+### Testing
+
+- JVM 自动化测试扩展至 121 项断言，全部通过；JSON/CSV 导出通过 Python 解析校验。
+- Android 17 真机验证：CPU 3 轮、内存 3 轮、存储 3 轮、GPU 1 轮与 3 轮；Monitor 来源/原因/历史；Root 脚本 34 项检查；服务 Root apply/restore、快速 stop/start、强杀后恢复、前台服务类型。
+
+### Known issues
+
+- SAF 系统文件选择器在真机自动化环境受前台切换干扰，未完成端到端点选验证；导出序列化已由 JVM 测试校验，SAF 代码路径已编译并在真机安装运行。
+- 不同 OEM 的 Root governor/cgroup 节点差异、长时间（数十分钟）热稳定性未做多设备/长时测试。
+- 非 Root 应用在部分系统上无法读取 `/proc/stat`、KGSL 频率/利用率/温度、sysfs 电池电流，页面如实显示 N/A 与原因。
+
 ## v2.0.0 — 2026-12-16
 
 ### Added

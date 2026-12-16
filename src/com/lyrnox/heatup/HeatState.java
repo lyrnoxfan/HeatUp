@@ -38,6 +38,7 @@ public final class HeatState {
         public boolean rootRequested;
         public boolean rootActive;
         public String rootError = "";
+        public String rootMessage = "";
         public List<ModuleInfo> modules = new ArrayList<ModuleInfo>();
         public long updatedAt;
     }
@@ -89,6 +90,7 @@ public final class HeatState {
         snapshot.rootRequested = false;
         snapshot.rootActive = false;
         snapshot.rootError = old.rootError;
+        snapshot.rootMessage = old.rootMessage;
         snapshot.modules = new ArrayList<ModuleInfo>();
         snapshot.updatedAt = System.currentTimeMillis();
         lastStopReason = reason == null ? "" : reason;

@@ -1,6 +1,7 @@
 package com.lyrnox.heatup;
 
 import android.content.Context;
+import android.util.Log;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -45,7 +46,7 @@ public final class StressEngine {
                     || prev.cpuThreads != next.cpuThreads
                     || prev.cpuDutyPercent != next.cpuDutyPercent;
             if (cfg.cpuEnabled) {
-                if (!cpu.isRequested() || cpuParamsChanged) {
+                if (needsRestart(cpu, cpuParamsChanged)) {
                     safeStop(cpu);
                     cpu.configure(next);
                     safeStart(cpu);
@@ -60,7 +61,7 @@ public final class StressEngine {
                     || prev.gpuLoops != next.gpuLoops
                     || prev.gpuFpsLimit != next.gpuFpsLimit;
             if (gpuEnabled) {
-                if (!gpu.isRequested() || gpuParamsChanged) {
+                if (needsRestart(gpu, gpuParamsChanged)) {
                     safeStop(gpu);
                     gpu.configure(next);
                     safeStart(gpu);
@@ -74,7 +75,7 @@ public final class StressEngine {
                     || prev.networkRateLimitBps != next.networkRateLimitBps
                     || prev.networkMaxBytes != next.networkMaxBytes;
             if (cfg.network) {
-                if (!network.isRequested() || netParamsChanged) {
+                if (needsRestart(network, netParamsChanged)) {
                     safeStop(network);
                     network.configure(next);
                     safeStart(network);
@@ -127,15 +128,27 @@ public final class StressEngine {
     private static void safeStart(LoadModule module) {
         try {
             module.start();
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            Log.w("HeatUpEngine", "start " + module.getName() + " failed: "
+                    + t.getClass().getSimpleName() + ": " + t.getMessage());
         }
     }
 
     private static void safeStop(LoadModule module) {
         try {
             module.stop();
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            Log.w("HeatUpEngine", "stop " + module.getName() + " failed: "
+                    + t.getClass().getSimpleName() + ": " + t.getMessage());
         }
+    }
+
+    private static boolean needsRestart(LoadModule module, boolean paramsChanged) {
+        if (!module.isRequested()) return true;
+        if (paramsChanged) return true;
+        String state = module.getState();
+        return LoadModule.STATE_ERROR.equals(state)
+                || LoadModule.STATE_UNAVAILABLE.equals(state);
     }
 
     public HeatConfig getConfig() {

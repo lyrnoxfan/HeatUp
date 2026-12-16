@@ -871,6 +871,15 @@
                         android:text="仅切换受支持的 performance governor，保留系统温控"
                         android:textColor="@color/muted2"
                         android:textSize="10sp" />
+
+                    <TextView
+                        android:id="@+id/tvRootStatus"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="未启用"
+                        android:textColor="@color/muted2"
+                        android:textSize="9sp" />
                 </LinearLayout>
 
                 <Switch

@@ -12,6 +12,7 @@ public final class SpeakerBurner implements LoadModule {
     private static final int SAMPLE_RATE = 44100;
 
     private final Context context;
+    private final Object resourceLock = new Object();
     private volatile boolean requested;
     private volatile boolean running;
     private volatile boolean active;
@@ -27,21 +28,24 @@ public final class SpeakerBurner implements LoadModule {
     }
 
     @Override
-    public void start() {
+    public synchronized void start() {
         stop();
         requested = true;
         error = "";
         active = false;
         pumpAlive = false;
         try {
-            audioManager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
-            if (audioManager != null) {
-                try {
-                    int max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-                    previousVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
-                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, max, 0);
-                } catch (Throwable ignored) {
-                    previousVolume = -1;
+            AudioManager manager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+            synchronized (resourceLock) {
+                audioManager = manager;
+                if (audioManager != null) {
+                    try {
+                        int max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                        previousVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
+                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, max, 0);
+                    } catch (Throwable ignored) {
+                        previousVolume = -1;
+                    }
                 }
             }
 
@@ -66,13 +70,17 @@ public final class SpeakerBurner implements LoadModule {
                     .build();
             if (audioTrack.getState() != AudioTrack.STATE_INITIALIZED) {
                 audioTrack.release();
-                restoreVolume();
+                synchronized (resourceLock) {
+                    restoreVolumeLocked();
+                }
                 error = "AudioTrack 初始化失败";
                 return;
             }
             audioTrack.setVolume(1.0f);
             audioTrack.play();
-            track = audioTrack;
+            synchronized (resourceLock) {
+                track = audioTrack;
+            }
             running = true;
             pumpAlive = true;
             active = true;
@@ -88,9 +96,12 @@ public final class SpeakerBurner implements LoadModule {
         } catch (Throwable t) {
             error = t.getClass().getSimpleName() + ": " + String.valueOf(t.getMessage());
             cleanupTrack();
-            restoreVolume();
+            synchronized (resourceLock) {
+                restoreVolumeLocked();
+            }
             running = false;
             active = false;
+            pumpAlive = false;
         }
     }
 
@@ -99,6 +110,7 @@ public final class SpeakerBurner implements LoadModule {
         Random random = new Random(20261216L);
         double phase = 0.0;
         double step = 2.0 * Math.PI * 90.0 / SAMPLE_RATE;
+        boolean failed = false;
         try {
             while (running) {
                 for (int i = 0; i < buffer.length; i++) {
@@ -113,8 +125,7 @@ public final class SpeakerBurner implements LoadModule {
                 if (written < 0) {
                     if (running) {
                         error = "AudioTrack write error " + written;
-                        running = false;
-                        active = false;
+                        failed = true;
                     }
                     break;
                 }
@@ -122,17 +133,27 @@ public final class SpeakerBurner implements LoadModule {
         } catch (Throwable t) {
             if (running) {
                 error = t.getClass().getSimpleName() + ": " + String.valueOf(t.getMessage());
-                running = false;
-                active = false;
+                failed = true;
             }
         } finally {
             pumpAlive = false;
+            if (failed) {
+                running = false;
+                active = false;
+                cleanupTrack();
+                synchronized (resourceLock) {
+                    restoreVolumeLocked();
+                }
+            }
         }
     }
 
     private void cleanupTrack() {
-        AudioTrack current = track;
-        track = null;
+        AudioTrack current;
+        synchronized (resourceLock) {
+            current = track;
+            track = null;
+        }
         if (current != null) {
             try {
                 current.pause();
@@ -149,8 +170,18 @@ public final class SpeakerBurner implements LoadModule {
         }
     }
 
+    private void restoreVolumeLocked() {
+        if (audioManager != null && previousVolume >= 0) {
+            try {
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, previousVolume, 0);
+            } catch (Throwable ignored) {
+            }
+        }
+        previousVolume = -1;
+    }
+
     @Override
-    public void stop() {
+    public synchronized void stop() {
         running = false;
         requested = false;
         cleanupTrack();
@@ -166,17 +197,10 @@ public final class SpeakerBurner implements LoadModule {
         }
         active = false;
         pumpAlive = false;
-        restoreVolume();
-    }
-
-    private void restoreVolume() {
-        if (audioManager != null && previousVolume >= 0) {
-            try {
-                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, previousVolume, 0);
-            } catch (Throwable ignored) {
-            }
+        error = "";
+        synchronized (resourceLock) {
+            restoreVolumeLocked();
         }
-        previousVolume = -1;
     }
 
     @Override
@@ -198,6 +222,7 @@ public final class SpeakerBurner implements LoadModule {
     public String getState() {
         if (isRunning()) return STATE_RUNNING;
         if (requested && error != null && error.length() > 0) return STATE_UNAVAILABLE;
+        if (requested) return STATE_STARTING;
         return STATE_STOPPED;
     }
 
@@ -210,6 +235,7 @@ public final class SpeakerBurner implements LoadModule {
     public String getSummary() {
         if (isRunning()) return "扬声器 90Hz";
         if (error != null && error.length() > 0) return "不可用: " + error;
+        if (requested) return "启动中";
         return "停止";
     }
 

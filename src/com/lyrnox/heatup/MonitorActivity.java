@@ -1,7 +1,9 @@
 package com.lyrnox.heatup;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.graphics.Typeface;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -10,7 +12,9 @@ import android.view.View;
 import android.view.Window;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
+import java.io.OutputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -21,14 +25,20 @@ import java.util.concurrent.Executors;
 
 public class MonitorActivity extends Activity {
     private static final long SAMPLE_INTERVAL_MS = 1000L;
+    private static final int MAX_HISTORY = 600;
+    private static final int REQUEST_EXPORT_JSON = 2001;
+    private static final int REQUEST_EXPORT_CSV = 2002;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private ExecutorService executor;
+    private ExecutorService exportExecutor;
     private volatile boolean active;
     private volatile boolean sampling;
     private DeviceMonitor monitor;
     private LinearLayout content;
     private TextView tvUpdated;
+    private TextView tvHistory;
+    private final List<DeviceMonitor.Snapshot> history = new ArrayList<DeviceMonitor.Snapshot>();
 
     private static final class Row {
         TextView value;
@@ -36,6 +46,8 @@ public class MonitorActivity extends Activity {
     }
 
     private final List<Row> cpuAvgRows = new ArrayList<Row>();
+    private Row cpuTempRow;
+    private Row socTempRow;
     private final List<Row> gpuRows = new ArrayList<Row>();
     private final List<Row> batteryRows = new ArrayList<Row>();
     private final List<Row> systemRows = new ArrayList<Row>();
@@ -55,6 +67,7 @@ public class MonitorActivity extends Activity {
         setContentView(R.layout.activity_monitor);
         content = (LinearLayout) findViewById(R.id.monitorContent);
         tvUpdated = (TextView) findViewById(R.id.tvMonitorUpdated);
+        tvHistory = (TextView) findViewById(R.id.tvMonitorHistory);
         findViewById(R.id.btnBack).setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -63,6 +76,19 @@ public class MonitorActivity extends Activity {
         });
         monitor = new DeviceMonitor(this);
         executor = Executors.newSingleThreadExecutor();
+        exportExecutor = Executors.newSingleThreadExecutor();
+        findViewById(R.id.btnMonitorExportJson).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                requestExport("json");
+            }
+        });
+        findViewById(R.id.btnMonitorExportCsv).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                requestExport("csv");
+            }
+        });
         buildUi();
     }
 
@@ -71,6 +97,8 @@ public class MonitorActivity extends Activity {
         // CPU section
         LinearLayout cpu = addSection("CPU");
         cpuAvgRows.add(addRow(cpu, "平均利用率", "N/A", "来源: N/A"));
+        cpuTempRow = addRow(cpu, "CPU 温度", "N/A", "来源: N/A");
+        socTempRow = addRow(cpu, "SoC 温度", "N/A", "来源: N/A");
         clustersRow = addRow(cpu, "Cluster", "N/A", "来源: N/A");
         tvClusters = addMonoBlock(cpu, "N/A");
         coresRow = addRow(cpu, "各核心频率 / 利用率", "N/A", "来源: /proc/stat + sysfs");
@@ -210,6 +238,7 @@ public class MonitorActivity extends Activity {
     protected void onDestroy() {
         active = false;
         if (executor != null) executor.shutdownNow();
+        if (exportExecutor != null) exportExecutor.shutdownNow();
         super.onDestroy();
     }
 
@@ -245,18 +274,32 @@ public class MonitorActivity extends Activity {
 
     private void render(DeviceMonitor.Snapshot s) {
         if (isFinishing() || isDestroyed()) return;
+        if (history.isEmpty() || history.get(history.size() - 1).timestampMs != s.timestampMs) {
+            history.add(s);
+            while (history.size() > MAX_HISTORY) history.remove(0);
+        }
+        tvHistory.setText("历史 " + history.size() + " 条（最多 " + MAX_HISTORY + "）");
         SimpleDateFormat fmt = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
         tvUpdated.setText("采样时间 " + fmt.format(new Date(s.timestampMs))
                 + " · 间隔 " + s.sampleIntervalMs + " ms · 只读采集，不施加负载");
 
         // CPU
         setRow(cpuAvgRows.get(0), pct(s.cpu.avgUtilPercent), "来源: " + s.cpu.sourceUtil);
+        if (s.thermal != null) {
+            setRow(cpuTempRow, temp(s.thermal.cpuTemp),
+                    "来源: " + sourceWithError(s.thermal.cpuTempSource,
+                            Float.isNaN(s.thermal.cpuTemp) ? "无有效 CPU 温度源" : ""));
+            setRow(socTempRow, temp(s.thermal.socTemp),
+                    "来源: " + sourceWithError(s.thermal.socTempSource,
+                            Float.isNaN(s.thermal.socTemp) ? "无有效 SoC 温度源" : ""));
+        }
         StringBuilder clusters = new StringBuilder();
         for (DeviceMonitor.ClusterMetric c : s.cpu.clusters) {
             if (clusters.length() > 0) clusters.append("\n");
             clusters.append(c.name).append(" [").append(c.cpus).append("] ")
-                    .append(c.governor).append("  ")
-                    .append(freqKHz(c.curFreqKHz)).append(" / ").append(freqKHz(c.maxFreqKHz));
+                    .append(c.governor).append(c.governorError.length() > 0
+                            ? " (N/A: " + shortReason(c.governorError) + ")" : "").append("  ")
+                    .append(freqKHz(c.curFreqKHz, c.freqError)).append(" / ").append(freqKHz(c.maxFreqKHz, ""));
         }
         String clusterText = clusters.length() == 0 ? "N/A" : clusters.toString();
         setRow(clustersRow, s.cpu.clusters.isEmpty() ? "N/A" : s.cpu.clusters.size() + " 个",
@@ -269,37 +312,44 @@ public class MonitorActivity extends Activity {
             if (cores.length() > 0) cores.append("\n");
             cores.append("cpu").append(c.id)
                     .append(c.online ? " " : " (离线)")
-                    .append(" ").append(freqKHz(c.curFreqKHz))
+                    .append(" ").append(freqKHz(c.curFreqKHz, c.freqError))
                     .append("  util ").append(pct(c.utilPercent))
+                    .append(c.utilError.length() > 0 && Float.isNaN(c.utilPercent)
+                            ? " (" + shortReason(c.utilError) + ")" : "")
                     .append("  ").append(c.governor);
         }
         tvCores.setText(cores.length() == 0 ? "N/A" : cores.toString());
 
         // GPU
         DeviceMonitor.GpuMetric g = s.gpu;
-        setRow(gpuRows.get(0), g.available ? (g.state + " · " + g.model) : "N/A（未发现 GPU sysfs）",
+        String gpuModel = "N/A".equals(g.model) && g.modelError.length() > 0
+                ? "N/A (" + shortReason(g.modelError) + ")" : g.model;
+        setRow(gpuRows.get(0), g.available ? (g.state + " · " + gpuModel) : "N/A（未发现 GPU 节点）",
                 "来源: " + (monitor.getInspector().gpu.rootPath == null ? "N/A" : monitor.getInspector().gpu.rootPath));
         setRow(gpuRows.get(1), g.curFreqHz > 0 ? (fmtHz(g.curFreqHz) + " / " + fmtHz(g.maxFreqHz)) : "N/A",
-                "来源: " + (g.sourceFreq.equals("N/A") ? "N/A" : g.sourceFreq));
-        setRow(gpuRows.get(2), pct(g.utilPercent), "来源: " + g.sourceUtil);
-        setRow(gpuRows.get(3), temp(g.tempC), "来源: " + g.sourceTemp);
+                "来源: " + sourceWithError(g.sourceFreq, g.freqError));
+        setRow(gpuRows.get(2), pct(g.utilPercent), "来源: " + sourceWithError(g.sourceUtil, g.utilError));
+        setRow(gpuRows.get(3), temp(g.tempC), "来源: " + sourceWithError(g.sourceTemp, g.tempError));
         setRow(gpuRows.get(4), g.governor, "来源: " + (monitor.getInspector().gpu.governorPath == null
-                || monitor.getInspector().gpu.governorPath.length() == 0 ? "N/A" : "sysfs:" + monitor.getInspector().gpu.governorPath));
+                || monitor.getInspector().gpu.governorPath.length() == 0 ? "N/A"
+                : "sysfs:" + monitor.getInspector().gpu.governorPath)
+                + (g.governorError.length() > 0 ? " · " + g.governorError : ""));
 
         // Battery
         DeviceMonitor.BatteryMetric b = s.battery;
-        setRow(batteryRows.get(0), temp(b.tempC), "来源: " + b.sourceTemp);
+        setRow(batteryRows.get(0), temp(b.tempC), "来源: " + sourceWithError(b.sourceTemp, b.tempError));
         setRow(batteryRows.get(1), Float.isNaN(b.voltageV) ? "N/A" : String.format(Locale.US, "%.3f V", b.voltageV),
-                "来源: " + b.sourceVoltage);
+                "来源: " + sourceWithError(b.sourceVoltage, b.voltageError));
         String currentText = Float.isNaN(b.currentA) ? "N/A"
                 : String.format(Locale.US, "%.3f A（%s）", b.currentA, b.currentSign);
-        setRow(batteryRows.get(2), currentText, "来源: " + b.sourceCurrent);
+        setRow(batteryRows.get(2), currentText, "来源: " + sourceWithError(b.sourceCurrent, b.currentError));
         setRow(batteryRows.get(3), Float.isNaN(b.powerW) ? "N/A" : String.format(Locale.US, "%.2f W", b.powerW),
-                "来源: " + b.sourcePower);
-        setRow(batteryRows.get(4), String.format(Locale.US, "%.4f Wh", b.energyWh),
-                "来源: 功率对时间积分（带符号，正=流入电池）");
+                "来源: " + sourceWithError(b.sourcePower, b.powerError));
+        setRow(batteryRows.get(4), Double.isNaN(b.energyWh) ? "N/A"
+                        : String.format(Locale.US, "%.4f Wh", b.energyWh),
+                "来源: " + b.sourceEnergy);
         String levelText = (b.levelPercent < 0 ? "N/A" : b.levelPercent + "%") + " · " + b.status + " · " + b.plugged;
-        setRow(batteryRows.get(5), levelText, "来源: " + b.sourceLevel);
+        setRow(batteryRows.get(5), levelText, "来源: " + sourceWithError(b.sourceLevel, b.levelError));
 
         // System
         DeviceMonitor.SystemMetric sys = s.system;
@@ -308,11 +358,11 @@ public class MonitorActivity extends Activity {
             mem = String.format(Locale.US, "%.2f / %.2f GB (%.0f%%)", sys.memUsedKb / 1048576.0,
                     sys.memTotalKb / 1048576.0, sys.memUsedKb * 100.0 / sys.memTotalKb);
         }
-        setRow(systemRows.get(0), mem, "来源: " + sys.sourceMem);
+        setRow(systemRows.get(0), mem, "来源: " + sourceWithError(sys.sourceMem, sys.memError));
         String swap = sys.swapTotalKb <= 0 ? "N/A" : String.format(Locale.US, "%.2f / %.2f GB",
                 (sys.swapTotalKb - sys.swapFreeKb) / 1048576.0, sys.swapTotalKb / 1048576.0);
         setRow(systemRows.get(1), swap, "来源: " + sys.sourceMem);
-        setRow(systemRows.get(2), sys.thermalLabel, "来源: " + sys.thermalSource);
+        setRow(systemRows.get(2), sys.thermalLabel, "来源: " + sourceWithError(sys.thermalSource, sys.thermalError));
         setRow(systemRows.get(3), sys.thermalZoneValid + " 有效 / " + sys.thermalZoneCount + " 总数",
                 "来源: /sys/class/thermal/thermal_zone*");
         String throttle = sys.throttleEvents + " 次";
@@ -320,7 +370,7 @@ public class MonitorActivity extends Activity {
         setRow(systemRows.get(5), formatDuration(sys.uptimeMs), "来源: " + sys.sourceUptime);
         String load = Double.isNaN(sys.load1) ? "N/A"
                 : String.format(Locale.US, "%.2f / %.2f / %.2f", sys.load1, sys.load5, sys.load15);
-        setRow(systemRows.get(6), load, "来源: " + sys.sourceLoad);
+        setRow(systemRows.get(6), load, "来源: " + sourceWithError(sys.sourceLoad, sys.loadError));
         setRow(thermalZonesRow, sys.thermalZoneCount + " 个 zone",
                 "来源: /sys/class/thermal/thermal_zone*/temp（禁用/无效/未识别不计入温度汇总）");
         StringBuilder zones = new StringBuilder();
@@ -331,7 +381,8 @@ public class MonitorActivity extends Activity {
                         .append("  [").append(sensor.category).append("]  ")
                         .append(sensor.isValid() ? temp(sensor.tempC) : "N/A")
                         .append("  mode=").append(sensor.mode)
-                        .append("  ").append(sensor.status);
+                        .append("  ").append(sensor.status)
+                        .append(sensor.reason.length() > 0 ? " (" + sensor.reason + ")" : "");
             }
         }
         tvThermalZones.setText(zones.length() == 0 ? "N/A" : zones.toString());
@@ -347,10 +398,96 @@ public class MonitorActivity extends Activity {
         return String.format(Locale.US, "%.1f%%", value);
     }
 
-    private static String freqKHz(long khz) {
-        if (khz <= 0L) return "N/A";
+    private static String freqKHz(long khz, String error) {
+        if (khz <= 0L) return error != null && error.length() > 0
+                ? "N/A (" + shortReason(error) + ")" : "N/A";
         if (khz >= 1_000_000L) return String.format(Locale.US, "%.2f GHz", khz / 1_000_000.0);
         return String.format(Locale.US, "%.0f MHz", khz / 1000.0);
+    }
+
+    private static String shortReason(String text) {
+        if (text == null) return "";
+        String s = text.replace('\n', ' ').trim();
+        return s.length() > 42 ? s.substring(0, 42) + "…" : s;
+    }
+
+    private static String sourceWithError(String source, String error) {
+        String s = source == null || source.length() == 0 ? "N/A" : source;
+        if (error == null || error.length() == 0) return s;
+        if (s.contains(error)) return s;
+        return s + " · " + shortReason(error);
+    }
+
+    private void requestExport(String format) {
+        if (history.isEmpty()) {
+            Toast.makeText(this, "暂无监控历史可导出", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("json".equals(format) ? "application/json" : "text/csv");
+        String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+        intent.putExtra(Intent.EXTRA_TITLE, "heatup_monitor_" + stamp + ("json".equals(format) ? ".json" : ".csv"));
+        try {
+            startActivityForResult(intent, "json".equals(format) ? REQUEST_EXPORT_JSON : REQUEST_EXPORT_CSV);
+        } catch (Throwable t) {
+            Toast.makeText(this, "无法打开保存位置选择器: " + t.getClass().getSimpleName(),
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQUEST_EXPORT_JSON && requestCode != REQUEST_EXPORT_CSV) return;
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        final Uri uri = data.getData();
+        final String format = requestCode == REQUEST_EXPORT_JSON ? "json" : "csv";
+        final List<DeviceMonitor.Snapshot> copy = new ArrayList<DeviceMonitor.Snapshot>(history);
+        final DeviceInspector inspector = monitor.getInspector();
+        final String content = "json".equals(format)
+                ? MonitorExporter.toJson(copy, inspector) : MonitorExporter.toCsv(copy, inspector);
+        exportExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                OutputStream out = null;
+                try {
+                    out = getContentResolver().openOutputStream(uri, "w");
+                    if (out == null) throw new IllegalStateException("无法打开输出流");
+                    out.write(content.getBytes("UTF-8"));
+                    out.flush();
+                    final int count = copy.size();
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!isFinishing() && !isDestroyed()) {
+                                Toast.makeText(MonitorActivity.this,
+                                        "已导出 " + count + " 条监控记录（" + format.toUpperCase(Locale.US) + "）",
+                                        Toast.LENGTH_SHORT).show();
+                            }
+                        }
+                    });
+                } catch (Throwable t) {
+                    final String msg = t.getClass().getSimpleName() + ": " + t.getMessage();
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!isFinishing() && !isDestroyed()) {
+                                Toast.makeText(MonitorActivity.this, "导出失败: " + msg,
+                                        Toast.LENGTH_SHORT).show();
+                            }
+                        }
+                    });
+                } finally {
+                    if (out != null) {
+                        try {
+                            out.close();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+        });
     }
 
     private static String fmtHz(long hz) {

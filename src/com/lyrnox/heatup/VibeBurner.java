@@ -74,6 +74,7 @@ public final class VibeBurner implements LoadModule {
         }
         active = false;
         requested = false;
+        error = "";
     }
 
     @Override
@@ -107,6 +108,7 @@ public final class VibeBurner implements LoadModule {
     public String getSummary() {
         if (active) return "振动";
         if (error != null && error.length() > 0) return "不可用: " + error;
+        if (requested) return "启动中";
         return "停止";
     }
 

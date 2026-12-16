@@ -55,6 +55,7 @@ public class MainActivity extends Activity implements HeatState.Listener {
     private TextView tvDurationValue;
     private TextView tvTempGuard;
     private TextView tvBanner;
+    private TextView tvRootStatus;
     private TextView btnStart;
     private Switch swNetwork;
     private Switch swCpu;
@@ -121,7 +122,31 @@ public class MainActivity extends Activity implements HeatState.Listener {
         setupListeners();
         spark.setSamples(history);
         syncFromState();
-        RecoveryManager.recoverAsync(getApplicationContext());
+        recoverRootAsync();
+    }
+
+    private void recoverRootAsync() {
+        if (!RootStateManager.needsRecovery(getApplicationContext())) return;
+        final android.content.Context app = getApplicationContext();
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    RecoveryManager.recoverBlocking(app);
+                } catch (Throwable ignored) {
+                }
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!isFinishing() && !isDestroyed() && !HeatState.current.running) {
+                            syncFromState();
+                        }
+                    }
+                });
+            }
+        }, "HeatRootRecoverUi");
+        t.setDaemon(true);
+        t.start();
     }
 
     private void bindViews() {
@@ -135,6 +160,7 @@ public class MainActivity extends Activity implements HeatState.Listener {
         tvDurationValue = (TextView) findViewById(R.id.tvDurationValue);
         tvTempGuard = (TextView) findViewById(R.id.tvTempGuard);
         tvBanner = (TextView) findViewById(R.id.tvBanner);
+        tvRootStatus = (TextView) findViewById(R.id.tvRootStatus);
         btnStart = (TextView) findViewById(R.id.btnStart);
         swNetwork = (Switch) findViewById(R.id.swNetwork);
         swCpu = (Switch) findViewById(R.id.swCpu);
@@ -672,6 +698,7 @@ public class MainActivity extends Activity implements HeatState.Listener {
 
         tvElapsed.setText(formatElapsed(s.elapsedMs));
         tvModules.setText(buildModuleSummary(cfg, s, running));
+        updateRootStatus(s, running, cfg);
 
         boolean showOverlay = running && cfg.maxBrightness && !overlayDismissed;
         heatOverlay.setVisibility(showOverlay ? View.VISIBLE : View.GONE);
@@ -709,6 +736,49 @@ public class MainActivity extends Activity implements HeatState.Listener {
         }
 
         applyWindowForState(running, cfg);
+    }
+
+    private void updateRootStatus(HeatState.Snapshot s, boolean running, HeatConfig cfg) {
+        if (tvRootStatus == null) return;
+        if (running && cfg.rootBoost) {
+            if (s.rootActive) {
+                tvRootStatus.setText(s.rootMessage != null && s.rootMessage.length() > 0
+                        ? "Root 生效 · " + shortText(s.rootMessage, 42) : "Root 生效");
+                tvRootStatus.setTextColor(getColor(R.color.good));
+            } else if (s.rootError != null && s.rootError.length() > 0) {
+                tvRootStatus.setText("Root 不可用 · " + shortText(s.rootError, 42));
+                tvRootStatus.setTextColor(getColor(R.color.bad));
+            } else {
+                tvRootStatus.setText("Root 授权 / 应用中…");
+                tvRootStatus.setTextColor(getColor(R.color.warn));
+            }
+            return;
+        }
+        if (RootStateManager.needsRecovery(this)) {
+            String err = RootStateManager.getLastError(this);
+            tvRootStatus.setText(err != null && err.length() > 0
+                    ? "Root 恢复待处理 · " + shortText(err, 42)
+                    : "Root 恢复待处理（下次启动自动恢复）");
+            tvRootStatus.setTextColor(getColor(R.color.warn));
+        } else {
+            String err = RootStateManager.getLastError(this);
+            if (err != null && err.length() > 0) {
+                tvRootStatus.setText("上次 Root 操作失败 · " + shortText(err, 42));
+                tvRootStatus.setTextColor(getColor(R.color.bad));
+            } else if (cfg.rootBoost) {
+                tvRootStatus.setText("启动加热时请求 Root 授权");
+                tvRootStatus.setTextColor(getColor(R.color.muted2));
+            } else {
+                tvRootStatus.setText("未启用（保留系统温控）");
+                tvRootStatus.setTextColor(getColor(R.color.muted2));
+            }
+        }
+    }
+
+    private static String shortText(String text, int max) {
+        if (text == null) return "";
+        String s = text.replace('\n', ' ').trim();
+        return s.length() > max ? s.substring(0, max) + "…" : s;
     }
 
     private String buildModuleSummary(HeatConfig cfg, HeatState.Snapshot s, boolean running) {
@@ -763,7 +833,11 @@ public class MainActivity extends Activity implements HeatState.Listener {
         if (cfg.rootBoost) {
             if (running) {
                 if (s.rootActive) {
-                    sb.append("  ·  Root 生效");
+                    if (s.rootMessage != null && s.rootMessage.contains("无需修改")) {
+                        sb.append("  ·  Root 已授权");
+                    } else {
+                        sb.append("  ·  Root 生效");
+                    }
                 } else if (s.rootError != null && s.rootError.length() > 0) {
                     sb.append("  ·  Root 不可用");
                 } else {

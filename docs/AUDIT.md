@@ -3,6 +3,54 @@
 审计对象：`https://github.com/lyrnoxfan/HeatUp`，基线提交 `620cbdd`（v1.1.0）。
 本报告按严重级别记录问题、原因、修复与验证；行号指基线版本（`git show 620cbdd:<file>`）。
 
+## v2.1.0 复审与修复（基线 bfa0849）
+
+### High / Critical
+
+1. **Root 锁误删（Critical）** — `tools/heatup_root.sh` 的 `release_lock` 无条件 `rm -rf "$LOCK"`，未持有锁的进程失败退出时也会删除其他进程的锁，导致并发 apply/restore 互相覆盖。修复：`LOCK_HELD` 标记 + 校验锁内 PID 等于当前 `$$` 才释放；获取锁失败不触发删除。
+2. **恢复失败仍删除状态文件（Critical）** — `restore_file` 忽略写入失败并总是 `rm -f "$state"`，可能丢失唯一恢复依据。修复：逐行校验路径/值，写入后回读校验，cgroup 校验 owner/group/mode/freeze，失败返回非零并保留状态文件；`restore`/`recover` 有失败时退出码 3，`apply` 遇到遗留恢复失败时拒绝覆盖。
+3. **pointer 非原子写入与损坏状态（High）** — pointer 直接覆盖写，状态文件缺少格式/路径校验，损坏文件被当作正常删除。修复：状态与 pointer 均通过临时文件原子改名；pointer 仅允许 `STATE_DIR/state_*.env`；损坏行报错并保留文件；清理遗留 `.tmp`。
+4. **PID 复用/陈旧锁（High）** — 仅 `kill -0` 判断存活，PID 被其他进程复用时锁永远不释放。修复：校验 `/proc/<pid>/cmdline` 包含 `heatup_root.sh`、锁时间戳（>180s 视为陈旧），并通过原子移动旧锁再检查 PID 归属避免误移新锁。
+5. **cgroup 修改未记录/部分失败（High）** — 先解冻再 chown/chmod，失败时没有状态记录。修复：修改前先把原始 uid/gid/mode 写入状态文件；失败时保留记录供恢复。
+6. **崩溃/强杀后未恢复（High）** — `RecoveryManager` 仅在 `isActive` 时恢复，且 `RootStateManager` 使用异步 `apply()`；崩溃窗口可能没有 active 标记。修复：`RootStateManager` 使用同步 `commit()` 并增加 pending 标记（apply 前写入、成功后保持、恢复成功才清除）；`needsRecovery = active || pending`；MainActivity 与服务启动均调用恢复；恢复失败保留 pending 与错误。
+7. **Root 锁竞争失败（High）** — 快速停止旧服务、启动新服务时，旧 cleanup 持有锁导致新服务 recover/apply 立即失败。修复：`RootController.runSuWithLockRetry` 对“another root operation is running”短暂重试（250ms × 4）；真机验证快速 stop/start 最终 apply 成功。
+
+### Load engine / Service
+
+8. **CpuBurner / NetworkBurner 快速重启旧线程复活（High）** — 共享 `running` 标志在 stop 后立即 start 会被旧线程重新看到，导致线程泄漏/双倍负载；旧网络线程还会引用新 budget。修复：引入 `generation` AtomicLong，每线程绑定自己的 generation 与 TrafficBudget；stop 递增 generation；JVM 测试快速重启后线程数回到基线。
+9. **状态不准确（Medium）** — CPU 启动即 running；网络未区分连接中/运行/错误；GPU 停止后仍显示旧错误；Torch/Vibe 停止后 summary 仍显示不可用。修复：统一 requested/active/error/stopped/starting 状态；GPU 增加 EGL/eglSwapBuffers 错误检查；Torch 注册 `TorchCallback` 跟踪系统关闭/不可用；停止清理 error。
+10. **SpeakerBurner 异常不恢复资源（High）** — pump 写错误只设置状态，未释放 AudioTrack 或恢复音量。修复：resourceLock 保护 track/volume，pump 失败与 stop 均 cleanupTrack + restoreVolumeLocked。
+11. **HeatService 快速 stop/start 竞态（High）** — `cleanupDone` 在 main 重置导致旧 cleanup 与新 start 交错：旧 cleanup 可能误释放新 WakeLock、覆盖新状态，`stopUiRunnable` 可能误停新会话；实测发现新服务 start 时旧 cleanup 仍在跑。修复：cleanup 仅在 `!running` 时释放 WakeLock/写 stopped/发 stopUi；start worker 重置 cleanupDone；stopUi 检查 running/cleanupDone；Root 锁重试；真机验证快速 stop/start 后服务、线程、状态与 governor 正常。
+12. **模块失败不重试（Medium）** — `StressEngine` 对 requested 但 error/unavailable 的模块在配置变化时不再重试。修复：`needsRestart` 对 ERROR/UNAVAILABLE 状态重试；safeStart/safeStop 记录日志。
+
+### Monitor
+
+13. **失败原因缺失（Medium）** — 只显示 N/A 不说明原因；GPU 状态固定“可读取”；cluster governor 使用启动时缓存值；热区只扫描一次。修复：DeviceInspector 增加带 error 的读取结果；CPU/GPU/电池/系统/热区均显示文件不存在/无权限/解析失败/无效值等具体原因；cluster governor 每次读取；热区每 30 秒重扫；历史记录最多 600 条与导出。
+14. **数据有效性（Medium）** — 电池能量在无有效功率时显示 0；GPU 部分可读仍显示可读取。修复：无功率样本时 energyWh=NaN 显示 N/A；GPU 按实际可读项显示 可读取/部分可读/不可读（原因）；保留每个热区独立传感器数据。
+
+### Benchmark
+
+15. **CPU 每秒曲线为 0（High，真机发现）** — worker 只在轮次结束才把 units 写入共享计数，主线程每秒采样始终看到 0。修复：worker 每累计 65536 units 写入一次；真机 3 轮测试曲线恢复为 5 个真实每秒吞吐点。
+16. **缺少多轮统计与初始化耗时（Medium）** — 增加 1/3/5 轮、中位数、min/max、波动率、每轮值；初始化耗时（预热/线程建立/EGL 首帧/数组分配/临时目录准备）与正式测试耗时分离；结果文本以 ms/s 清晰显示。
+17. **存储测试清理与空间（Medium）** — 使用应用私有 `cacheDir/heatup_bench`，运行前清理旧文件，检查可用空间（文件大小 + 64MB 预留），大小限制 16–512MB，finally 删除临时文件并移除空目录；真机验证测试后目录不存在。
+18. **取消与资源释放（Medium）** — CPU/GPU/内存/存储均检查取消，GPU 每轮 finally stop，存储流/RandomAccessFile 全部 finally 关闭；EGL 增加错误检查；BenchmarkActivity 支持取消并保持 UI 状态一致。
+19. **导出（Medium）** — 新增 BenchmarkExport JSON/CSV（设备、版本、时间、参数、指标、轮次值、曲线、条件、说明）与 SAF 保存；JVM 测试用 Python `json.load` 与 `csv.reader` 校验。
+
+### 自动化与真机验证（v2.1.0）
+
+- JVM：`./tests/run_tests.sh` 通过 121 项断言；包含 TrafficBudget 并发、ThermalClassifier、LoadSettings、CpuBurner/NetworkBurner 快速重启无泄漏、BenchmarkStats/Result/Export JSON/CSV 校验。
+- 真机 Root：`tests/device_root_test.sh` 34/34 通过；验证状态文件 700/600、重复 apply 仅 1 个状态文件、幂等 restore、recover、陈旧锁与 PID 复用、活跃锁拒绝并发且不删除锁、损坏状态文件保留并返回 3、pointer 清理、非法 PID、tmp 清理、温控快照完全不变。
+- 真机服务：Android 17 前台服务 `types=0x40000000`；Root 模式 `apply ok` / `restore ok`；快速 stop/start 重试后 Root 生效并最终完整清理（svc=0、threads=0、gov=walt、state 空）；强杀进程后遗留 performance governor，重新启动服务自动 recover 回 walt。
+- 真机 Benchmark（v2.1）：CPU 单核 3 轮 5s → 中位 38,045,011 units/s，波动 1.82%，初始化 16ms，正式 15.05s，逐秒曲线正常；内存 3 轮 → 中位写 1.06 GB/s、读 1.16 GB/s、随机 36.74M ops/s；存储 3 轮 64MB → 中位写 914.0 MB/s、读 5901.5 MB/s、随机写 112504 IOPS、读 392666 IOPS，测试后私有目录已删除；GPU 1 轮 5s → 1128.3 / 408.1 / 129.3 fps，初始化 80ms；GPU 3 轮 5s → 持续配置中位 128.2 fps，波动 0.66%，初始化 285ms，正式 45.19s。
+- 真机 Monitor：CPU cluster/频率正常；`/proc/stat` 无权限显示 `N/A (/proc/stat 无读取权限)`；KGSL 频率/利用率无权限显示 N/A 与原因，GPU 状态“部分可读”，温度回退热区并注明“KGSL 无读取权限；回退热区”；电池温度/电压来自 BatteryManager，电流 sysfs 无权限显示 N/A 与原因；历史计数与导出按钮正常显示。
+
+### 未验证项（v2.1.0）
+
+- SAF 系统文件选择器端到端点选/保存：真机自动化期间前台多次被其他应用抢占，未能完成 DocumentsUI 点选；JSON/CSV 序列化由 JVM 测试验证，SAF 调用代码已编译并在真机页面显示导出按钮。需要在人工操作下点选保存位置确认文件落地。
+- 不同 OEM（无 KGSL devfreq governor、无 cgroup v2 freeze、不同 governor 列表）的 Root 行为：脚本动态发现并跳过缺失节点，未在多台设备实测。
+- 长时间（数十分钟）热稳定性、电池温度阈值/系统严重热状态自动停止的实际触发：逻辑保留并已审查，未做长时老化测试。
+- 非 Root 与 Root 下 Monitor 全量指标在不同 Android 版本（14/15/16）的差异：Android 17 真机已验证，旧版本仅构建兼容性检查。
+
 ## Critical
 
 ### C1. 旧 Root 脚本主动关闭系统温控

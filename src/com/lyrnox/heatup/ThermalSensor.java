@@ -12,10 +12,11 @@ public final class ThermalSensor {
     public final float raw;
     public final float tempC;
     public final String source;
+    public final String reason;
 
     public ThermalSensor(String id, String zonePath, String tempPath, String type,
                          String category, String mode, boolean readable, String status,
-                         float raw, float tempC, String source) {
+                         float raw, float tempC, String source, String reason) {
         this.id = id;
         this.zonePath = zonePath;
         this.tempPath = tempPath;
@@ -27,6 +28,7 @@ public final class ThermalSensor {
         this.raw = raw;
         this.tempC = tempC;
         this.source = source == null ? "" : source;
+        this.reason = reason == null ? "" : reason;
     }
 
     public boolean isValid() {

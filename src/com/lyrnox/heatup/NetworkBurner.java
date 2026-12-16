@@ -6,6 +6,7 @@ import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicLong;
 
 public final class NetworkBurner implements LoadModule {
     public static final long MAX_BYTES = 1024L * 1024L * 1024L;
@@ -22,8 +23,10 @@ public final class NetworkBurner implements LoadModule {
         volatile InputStream input;
     }
 
+    private final AtomicLong generation = new AtomicLong(0L);
     private volatile boolean requested;
     private volatile boolean running;
+    private volatile boolean active;
     private volatile boolean limitReached;
     private volatile int threadCount = 2;
     private volatile long maxBytes = MAX_BYTES;
@@ -31,10 +34,10 @@ public final class NetworkBurner implements LoadModule {
     private volatile String error = "";
     private volatile long startedAtNs;
     private volatile long finishedAtNs;
-    private TrafficBudget budget;
+    private volatile TrafficBudget budget;
     private Thread[] threads;
     private String[] urls = DEFAULT_URLS;
-    private final List<ConnectionHandle> active = new ArrayList<ConnectionHandle>();
+    private final List<ConnectionHandle> activeHandles = new ArrayList<ConnectionHandle>();
     private final Object rateLock = new Object();
     private long nextAllowedNs;
 
@@ -51,18 +54,21 @@ public final class NetworkBurner implements LoadModule {
     }
 
     @Override
-    public void start() {
+    public synchronized void start() {
         stop();
         requested = true;
         running = true;
+        active = false;
         limitReached = false;
         error = "";
         startedAtNs = System.nanoTime();
         finishedAtNs = 0L;
-        budget = new TrafficBudget(maxBytes);
+        final TrafficBudget myBudget = new TrafficBudget(maxBytes);
+        budget = myBudget;
         synchronized (rateLock) {
             nextAllowedNs = startedAtNs;
         }
+        final long gen = generation.incrementAndGet();
         final int n = Math.max(1, threadCount);
         Thread[] created = new Thread[n];
         try {
@@ -71,7 +77,7 @@ public final class NetworkBurner implements LoadModule {
                 Thread thread = new Thread(new Runnable() {
                     @Override
                     public void run() {
-                        loop(id);
+                        loop(gen, id, myBudget);
                     }
                 }, "HeatNet-" + i);
                 thread.setDaemon(true);
@@ -84,17 +90,31 @@ public final class NetworkBurner implements LoadModule {
         } catch (Throwable t) {
             error = t.getClass().getSimpleName() + ": " + String.valueOf(t.getMessage());
             running = false;
+            active = false;
+            generation.incrementAndGet();
+            for (Thread thread : created) {
+                if (thread != null) {
+                    try {
+                        thread.interrupt();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
             threads = null;
         }
     }
 
-    private void loop(int id) {
+    private boolean isGenRunning(long gen) {
+        return running && generation.get() == gen;
+    }
+
+    private void loop(long gen, int id, TrafficBudget myBudget) {
         byte[] buffer = new byte[64 * 1024];
         String[] currentUrls = urls;
         int index = Math.abs(id) % currentUrls.length;
-        while (running) {
-            if (budget.getCommitted() >= budget.getLimit()) {
-                markLimitReached();
+        while (isGenRunning(gen)) {
+            if (myBudget.getCommitted() >= myBudget.getLimit()) {
+                markLimitReached(gen, myBudget);
                 break;
             }
             ConnectionHandle handle = null;
@@ -106,68 +126,72 @@ public final class NetworkBurner implements LoadModule {
                 connection.setReadTimeout(8000);
                 connection.setInstanceFollowRedirects(true);
                 connection.setUseCaches(false);
-                connection.setRequestProperty("User-Agent", "HeatUp/1.1");
+                connection.setRequestProperty("User-Agent", "HeatUp/2.1");
                 connection.setRequestProperty("Accept-Encoding", "identity");
                 connection.setRequestProperty("Cache-Control", "no-cache");
                 handle = new ConnectionHandle();
                 handle.connection = connection;
-                synchronized (active) {
-                    active.add(handle);
+                synchronized (activeHandles) {
+                    activeHandles.add(handle);
                 }
                 connection.connect();
+                if (!isGenRunning(gen)) break;
                 int code = connection.getResponseCode();
+                if (!isGenRunning(gen)) break;
                 if (code < 200 || code >= 300) {
                     error = "HTTP " + code;
-                    sleepInterruptible(400L);
+                    sleepInterruptible(gen, 400L);
                     continue;
                 }
                 InputStream input = connection.getInputStream();
                 handle.input = input;
                 error = "";
-                while (running) {
-                    int want = budget.reserve(buffer.length);
+                while (isGenRunning(gen)) {
+                    int want = myBudget.reserve(buffer.length);
                     if (want <= 0) {
-                        if (budget.getCommitted() >= budget.getLimit()) {
-                            markLimitReached();
+                        if (myBudget.getCommitted() >= myBudget.getLimit()) {
+                            markLimitReached(gen, myBudget);
                             break;
                         }
                         // Remaining budget is reserved by other threads; wait for
                         // them to commit/release instead of stopping early.
-                        sleepInterruptible(10L);
+                        sleepInterruptible(gen, 10L);
                         continue;
                     }
                     int read;
                     try {
                         read = input.read(buffer, 0, want);
                     } catch (Throwable readError) {
-                        budget.releaseReservation(want);
+                        myBudget.releaseReservation(want);
                         throw readError;
                     }
                     if (read <= 0) {
-                        budget.releaseReservation(want);
+                        myBudget.releaseReservation(want);
                         break;
                     }
-                    budget.commit(read, want - read);
-                    throttle(read);
+                    myBudget.commit(read, want - read);
+                    if (!active) active = true;
+                    throttle(gen, read);
                 }
             } catch (Throwable t) {
-                if (running) {
+                if (isGenRunning(gen)) {
                     String msg = t.getMessage();
                     error = t.getClass().getSimpleName()
                             + (msg == null || msg.length() == 0 ? "" : ": " + msg);
-                    sleepInterruptible(500L);
+                    sleepInterruptible(gen, 500L);
                 }
             } finally {
                 closeHandle(handle);
             }
         }
-        if (budget != null && budget.getCommitted() >= budget.getLimit()) {
-            markLimitReached();
+        if (isGenRunning(gen) && myBudget.getCommitted() >= myBudget.getLimit()) {
+            markLimitReached(gen, myBudget);
         }
     }
 
-    private void markLimitReached() {
-        if (budget == null || budget.getCommitted() < budget.getLimit()) {
+    private void markLimitReached(long gen, TrafficBudget myBudget) {
+        if (generation.get() != gen) return;
+        if (myBudget == null || myBudget.getCommitted() < myBudget.getLimit()) {
             return;
         }
         if (!limitReached) {
@@ -179,8 +203,8 @@ public final class NetworkBurner implements LoadModule {
 
     private void closeHandle(ConnectionHandle handle) {
         if (handle == null) return;
-        synchronized (active) {
-            active.remove(handle);
+        synchronized (activeHandles) {
+            activeHandles.remove(handle);
         }
         InputStream input = handle.input;
         if (input != null) {
@@ -197,7 +221,7 @@ public final class NetworkBurner implements LoadModule {
         }
     }
 
-    private void throttle(int readBytes) {
+    private void throttle(long gen, int readBytes) {
         long limit = rateLimitBps;
         if (limit <= 0L || readBytes <= 0) return;
         long now = System.nanoTime();
@@ -208,43 +232,46 @@ public final class NetworkBurner implements LoadModule {
             nextAllowedNs = start + needNs;
             sleepNs = nextAllowedNs - now;
         }
-        while (running && sleepNs > 0L) {
+        while (isGenRunning(gen) && sleepNs > 0L) {
             long chunk = Math.min(sleepNs, 100_000_000L);
             long ms = chunk / 1_000_000L;
             int ns = (int) (chunk % 1_000_000L);
             try {
                 Thread.sleep(ms, ns);
             } catch (InterruptedException e) {
-                if (!running) return;
+                if (!isGenRunning(gen)) return;
             }
             sleepNs -= chunk;
         }
     }
 
-    private void sleepInterruptible(long ms) {
+    private void sleepInterruptible(long gen, long ms) {
         long remaining = ms;
-        while (running && remaining > 0L) {
+        while (isGenRunning(gen) && remaining > 0L) {
             long chunk = Math.min(remaining, 100L);
             try {
                 Thread.sleep(chunk);
             } catch (InterruptedException e) {
-                if (!running) return;
+                if (!isGenRunning(gen)) return;
             }
             remaining -= chunk;
         }
     }
 
     @Override
-    public void stop() {
-        running = false;
+    public synchronized void stop() {
         requested = false;
+        running = false;
+        active = false;
+        generation.incrementAndGet();
+        error = "";
         if (startedAtNs > 0L && finishedAtNs <= 0L) {
             finishedAtNs = System.nanoTime();
         }
         List<ConnectionHandle> copy;
-        synchronized (active) {
-            copy = new ArrayList<ConnectionHandle>(active);
-            active.clear();
+        synchronized (activeHandles) {
+            copy = new ArrayList<ConnectionHandle>(activeHandles);
+            activeHandles.clear();
         }
         for (ConnectionHandle handle : copy) {
             InputStream input = handle.input;
@@ -288,7 +315,7 @@ public final class NetworkBurner implements LoadModule {
 
     @Override
     public boolean isRunning() {
-        return running;
+        return running && active;
     }
 
     @Override
@@ -298,9 +325,10 @@ public final class NetworkBurner implements LoadModule {
 
     @Override
     public String getState() {
-        if (running) return STATE_RUNNING;
-        if (limitReached) return STATE_LIMIT;
-        if (error != null && error.length() > 0) return STATE_ERROR;
+        if (requested && limitReached) return STATE_LIMIT;
+        if (requested && running && active) return STATE_RUNNING;
+        if (requested && running) return STATE_STARTING;
+        if (requested && error != null && error.length() > 0) return STATE_ERROR;
         return STATE_STOPPED;
     }
 
@@ -318,15 +346,21 @@ public final class NetworkBurner implements LoadModule {
             sb.append(" · ").append(formatBytes(speed)).append("/s");
         }
         if (limitReached) sb.append(" · 已达上限");
+        if (error != null && error.length() > 0) sb.append(" · ").append(error);
+        if (requested && !active && !limitReached && (error == null || error.length() == 0)) {
+            sb.append(" · 连接中");
+        }
         return sb.toString();
     }
 
     public long getBytes() {
-        return budget == null ? 0L : budget.getCommitted();
+        TrafficBudget b = budget;
+        return b == null ? 0L : b.getCommitted();
     }
 
     public long getMaxBytes() {
-        return budget == null ? maxBytes : budget.getLimit();
+        TrafficBudget b = budget;
+        return b == null ? maxBytes : b.getLimit();
     }
 
     public long getSpeedBytesPerSec() {
