@@ -8,6 +8,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * Total committed bytes can never exceed the configured limit.
  */
 public final class TrafficBudget {
+    /** Sentinel used for an unlimited network session. */
+    public static final long UNLIMITED = Long.MAX_VALUE;
+
     private final long limit;
     private final AtomicLong reserved = new AtomicLong(0L);
     private final AtomicLong committed = new AtomicLong(0L);
@@ -18,6 +21,10 @@ public final class TrafficBudget {
 
     public long getLimit() {
         return limit;
+    }
+
+    public boolean isUnlimited() {
+        return limit == UNLIMITED;
     }
 
     public long getCommitted() {
@@ -34,6 +41,7 @@ public final class TrafficBudget {
      */
     public int reserve(int maxWant) {
         if (maxWant <= 0) return 0;
+        if (isUnlimited()) return maxWant;
         while (true) {
             long r = reserved.get();
             long remaining = limit - r;
@@ -50,14 +58,17 @@ public final class TrafficBudget {
      */
     public void commit(int actualRead, int reservedUnused) {
         if (actualRead > 0) committed.addAndGet(actualRead);
+        if (isUnlimited()) return;
         if (reservedUnused > 0) reserved.addAndGet(-reservedUnused);
     }
 
     public void releaseReservation(int bytes) {
+        if (isUnlimited()) return;
         if (bytes > 0) reserved.addAndGet(-bytes);
     }
 
     public boolean isExhausted() {
+        if (isUnlimited()) return false;
         return committed.get() >= limit || reserved.get() >= limit;
     }
 }

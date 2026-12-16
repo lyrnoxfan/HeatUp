@@ -806,7 +806,12 @@ public class MainActivity extends Activity implements HeatState.Listener {
         if (cfg.network) {
             sb.append("  ·  网络");
             if (running && s.networkBytes > 0L) {
-                sb.append(" ").append(formatBytes(s.networkBytes)).append("/").append(formatBytes(s.networkMaxBytes));
+                sb.append(" ").append(formatBytes(s.networkBytes));
+                if (s.networkMaxBytes == NetworkBurner.UNLIMITED_BYTES || s.networkMaxBytes <= 0L) {
+                    sb.append("（无上限）");
+                } else {
+                    sb.append("/").append(formatBytes(s.networkMaxBytes));
+                }
                 if (s.networkSpeedBps > 0L) sb.append(" ").append(formatBytes(s.networkSpeedBps)).append("/s");
             }
         }

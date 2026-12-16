@@ -9,7 +9,9 @@ import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
 
 public final class NetworkBurner implements LoadModule {
-    public static final long MAX_BYTES = 1024L * 1024L * 1024L;
+    /** Unlimited network mode; kept as MAX_BYTES alias for compatibility. */
+    public static final long UNLIMITED_BYTES = TrafficBudget.UNLIMITED;
+    public static final long MAX_BYTES = UNLIMITED_BYTES;
 
     public static final String[] DEFAULT_URLS = new String[]{
             "https://speed.cloudflare.com/__down?bytes=25000000",
@@ -29,7 +31,7 @@ public final class NetworkBurner implements LoadModule {
     private volatile boolean active;
     private volatile boolean limitReached;
     private volatile int threadCount = 2;
-    private volatile long maxBytes = MAX_BYTES;
+    private volatile long maxBytes = UNLIMITED_BYTES;
     private volatile long rateLimitBps = 0L;
     private volatile String error = "";
     private volatile long startedAtNs;
@@ -43,7 +45,7 @@ public final class NetworkBurner implements LoadModule {
 
     public void configure(LoadSettings settings) {
         threadCount = Math.max(1, Math.min(8, settings.networkThreads));
-        maxBytes = settings.networkMaxBytes > 0L ? settings.networkMaxBytes : MAX_BYTES;
+        maxBytes = settings.networkMaxBytes > 0L ? settings.networkMaxBytes : UNLIMITED_BYTES;
         rateLimitBps = Math.max(0L, settings.networkRateLimitBps);
     }
 
@@ -340,7 +342,12 @@ public final class NetworkBurner implements LoadModule {
     @Override
     public String getSummary() {
         StringBuilder sb = new StringBuilder();
-        sb.append(formatBytes(getBytes())).append(" / ").append(formatBytes(getMaxBytes()));
+        sb.append(formatBytes(getBytes()));
+        if (isUnlimited()) {
+            sb.append(" / 无上限");
+        } else {
+            sb.append(" / ").append(formatBytes(getMaxBytes()));
+        }
         long speed = getSpeedBytesPerSec();
         if (speed > 0L) {
             sb.append(" · ").append(formatBytes(speed)).append("/s");
@@ -374,6 +381,10 @@ public final class NetworkBurner implements LoadModule {
 
     public boolean isLimitReached() {
         return limitReached;
+    }
+
+    public boolean isUnlimited() {
+        return getMaxBytes() == UNLIMITED_BYTES;
     }
 
     private static String formatBytes(long value) {

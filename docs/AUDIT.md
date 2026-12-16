@@ -3,6 +3,20 @@
 审计对象：`https://github.com/lyrnoxfan/HeatUp`，基线提交 `620cbdd`（v1.1.0）。
 本报告按严重级别记录问题、原因、修复与验证；行号指基线版本（`git show 620cbdd:<file>`）。
 
+## v2.1.2 调整：网络负载改为无上限
+
+### 变更
+
+- 问题：v2.1.1 网络负载使用 `NetworkBurner.MAX_BYTES = 1 GiB`，下载达到 1 GiB 后 `TrafficBudget` 耗尽并自动停止。
+- 修复：`NetworkBurner` 默认上限改为 `UNLIMITED_BYTES = TrafficBudget.UNLIMITED = Long.MAX_VALUE`；`TrafficBudget` 增加 `isUnlimited()` 无上限分支，`reserve` 始终返回请求字节数，`commit` 只累计实际下载，不维护预留计数，`isExhausted()` 恒为 false，避免 `Long.MAX_VALUE` 下的溢出与负预留。
+- `LoadSettings` 默认网络预算改为 `UNLIMITED_BYTES`；`NetworkBurner.isUnlimited()`、模块 summary 与 MainActivity 仪表盘摘要显示「无上限」；显式配置的上限仍可用于测试/限速。
+- 无上限模式下网络线程在 URL 下载完一个文件后会继续轮换 URL 重新连接，直到用户停止或自动停止。
+
+### 验证
+
+- JVM：`TrafficBudget` 无上限 reserve/commit/release 测试通过；本地 HTTP 服务器无上限下载测试超过 400 KB 后仍持续、未触发 limit 状态；既有显式 500,000 字节上限精确测试仍通过；121+ 项断言全部通过。
+- APK v2.1.2 构建与签名验证通过，真机安装验证。
+
 ## v2.1.1 修复：Root 授权后 Monitor 仍显示 N/A
 
 ### 问题

@@ -1,5 +1,18 @@
 # Changelog
 
+## v2.1.2 — 2026-12-16
+
+### Changed
+
+- 网络负载改为**无总流量上限**：`NetworkBurner` 默认使用 `UNLIMITED_BYTES`（`TrafficBudget.UNLIMITED`），持续下载直到用户停止或自动停止，不再在 1 GiB 时自动停止。
+- `TrafficBudget` 增加无上限模式（`isUnlimited()`，reserve/commit 不做上限截断与预留计数，避免大流量溢出）；显式上限仍保留用于测试与限速场景。
+- 仪表盘模块摘要与网络模块 summary 对无上限显示「无上限」，不再显示巨大的 `Long.MAX_VALUE` 字节数。
+
+### Testing
+
+- JVM 测试新增 `testTrafficBudgetUnlimited` 与本地 HTTP 服务器无上限下载测试（超过 400 KB 仍持续下载、不触发上限状态）；121+ 项断言通过。
+- APK 构建与签名验证通过；Android 17 真机安装验证。
+
 ## v2.1.1 — 2026-12-16
 
 ### Fixed

@@ -36,6 +36,7 @@ public final class HeatUpCoreTest {
 
     public static void main(String[] args) throws Exception {
         testTrafficBudgetConcurrency();
+        testTrafficBudgetUnlimited();
         testThermalClassifier();
         testLoadSettings();
         testCpuBurnerLifecycle();
@@ -82,6 +83,22 @@ public final class HeatUpCoreTest {
         check(b2.reserve(80) == 80, "reservation returned");
         b2.releaseReservation(80);
         check(b2.getReserved() == 20, "unused reservation released, active reservation kept");
+    }
+
+    private static void testTrafficBudgetUnlimited() {
+        TrafficBudget budget = new TrafficBudget(TrafficBudget.UNLIMITED);
+        check(budget.isUnlimited(), "budget unlimited flag");
+        check(budget.getLimit() == TrafficBudget.UNLIMITED, "budget unlimited limit");
+        check(budget.reserve(8192) == 8192, "unlimited reserve returns want");
+        budget.commit(8192, 0);
+        check(budget.reserve(65536) == 65536, "unlimited reserve again");
+        budget.commit(100, 65436);
+        check(budget.getCommitted() == 8292L, "unlimited committed sum");
+        check(budget.getReserved() == 0L, "unlimited reserved stays zero");
+        budget.releaseReservation(100);
+        check(budget.getReserved() == 0L, "unlimited release ignored safely");
+        check(!budget.isExhausted(), "unlimited never exhausted");
+        check(budget.reserve(0) == 0, "unlimited reserve zero");
     }
 
     private static void testThermalClassifier() {
@@ -136,6 +153,8 @@ public final class HeatUpCoreTest {
         check(fs.gpuSize == 64 && fs.gpuLoops == 96, "fast gpu params");
         check(fs.networkThreads == 2, "fast net threads");
         check(fs.networkMaxBytes == NetworkBurner.MAX_BYTES, "default network cap");
+        check(fs.networkMaxBytes == NetworkBurner.UNLIMITED_BYTES, "default network is unlimited");
+        check(NetworkBurner.MAX_BYTES == NetworkBurner.UNLIMITED_BYTES, "MAX_BYTES alias is unlimited");
 
         HeatConfig gentle = new HeatConfig(HeatConfig.MODE_GENTLE, true, false, true, false, false, 10, 45f);
         LoadSettings gs = LoadSettings.from(gentle, cores);
@@ -232,6 +251,22 @@ public final class HeatUpCoreTest {
             check(bytesAtLimit == cap, "network bytes should exactly fill cap, got " + bytesAtLimit);
             check(NetworkBurner.STATE_LIMIT.equals(burner.getState()) || !burner.isRunning(),
                     "network state after stop");
+
+            NetworkBurner unlimited = new NetworkBurner();
+            unlimited.setUrls(new String[]{"http://127.0.0.1:" + actualPort + "/data"});
+            unlimited.configure(new LoadSettings(1, 100, 0, 0, 0, 2, 0L, NetworkBurner.UNLIMITED_BYTES));
+            unlimited.start();
+            long unlimitedDeadline = System.currentTimeMillis() + 6000L;
+            while (System.currentTimeMillis() < unlimitedDeadline && unlimited.getBytes() < 400_000L) {
+                Thread.sleep(20L);
+            }
+            long unlimitedBytes = unlimited.getBytes();
+            boolean unlimitedLimit = unlimited.isLimitReached();
+            boolean unlimitedFlag = unlimited.isUnlimited();
+            unlimited.stop();
+            check(unlimitedBytes >= 400_000L, "unlimited network should keep downloading: " + unlimitedBytes);
+            check(!unlimitedLimit, "unlimited network must not hit limit");
+            check(unlimitedFlag, "unlimited flag true");
         } finally {
             server.stop(0);
             executor.shutdownNow();
@@ -416,7 +451,7 @@ public final class HeatUpCoreTest {
         String json = BenchmarkExport.toJson(list, device, 1700000002000L);
         String csv = BenchmarkExport.toCsv(list, device, 1700000002000L);
         check(json.contains("\"app\": \"HeatUp\""), "json app");
-        check(json.contains("\"version\": \"2.1.1\""), "json version");
+        check(json.contains("\"version\": \"2.1.2\""), "json version");
         check(json.contains("CPU \\\"quoted\\\""), "json escaping quote");
         check(json.contains("\"median\": null"), "json null for NaN");
         check(csv.startsWith("timestamp_iso,timestamp_ms,app_version"), "csv header");

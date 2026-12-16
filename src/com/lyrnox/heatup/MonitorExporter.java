@@ -7,7 +7,7 @@ import java.util.Locale;
 
 /** Serializes monitor history to self-describing JSON or CSV. */
 public final class MonitorExporter {
-    private static final String APP_VERSION = "2.1.1";
+    private static final String APP_VERSION = "2.1.2";
 
     private MonitorExporter() {
     }

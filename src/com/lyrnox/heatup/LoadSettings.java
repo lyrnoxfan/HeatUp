@@ -51,6 +51,6 @@ public final class LoadSettings {
         int gpuLoops = baseLoops > 0 ? Math.max(16, baseLoops * intensity / 100) : 0;
         int netThreads = cfg.mode == HeatConfig.MODE_EXTREME ? 3 : 2;
         return new LoadSettings(threads, duty, gpuSize, gpuLoops, 0,
-                netThreads, 0L, NetworkBurner.MAX_BYTES);
+                netThreads, 0L, NetworkBurner.UNLIMITED_BYTES);
     }
 }
