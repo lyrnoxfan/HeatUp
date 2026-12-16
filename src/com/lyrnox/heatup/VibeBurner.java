@@ -6,12 +6,14 @@ import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
 
-public final class VibeBurner {
+public final class VibeBurner implements LoadModule {
     private static final long[] PATTERN = new long[]{0L, 320L, 120L, 320L, 120L, 480L, 160L};
 
     private final Context context;
+    private volatile boolean requested;
+    private volatile boolean active;
+    private volatile String error = "";
     private Vibrator vibrator;
-    private boolean active;
 
     public VibeBurner(Context context) {
         this.context = context.getApplicationContext();
@@ -36,10 +38,17 @@ public final class VibeBurner {
         return vibrator;
     }
 
-    public boolean start() {
+    @Override
+    public void start() {
         stop();
+        requested = true;
+        error = "";
         Vibrator v = resolveVibrator();
-        if (v == null || !v.hasVibrator()) return false;
+        if (v == null || !v.hasVibrator()) {
+            error = "设备无振动马达";
+            active = false;
+            return;
+        }
         try {
             if (Build.VERSION.SDK_INT >= 26) {
                 VibrationEffect effect = VibrationEffect.createWaveform(PATTERN, 0);
@@ -49,11 +58,12 @@ public final class VibeBurner {
             }
             active = true;
         } catch (Throwable t) {
+            error = t.getClass().getSimpleName() + ": " + String.valueOf(t.getMessage());
             active = false;
         }
-        return active;
     }
 
+    @Override
     public void stop() {
         Vibrator v = vibrator;
         if (v != null) {
@@ -63,6 +73,41 @@ public final class VibeBurner {
             }
         }
         active = false;
+        requested = false;
+    }
+
+    @Override
+    public boolean isRequested() {
+        return requested;
+    }
+
+    @Override
+    public boolean isRunning() {
+        return active;
+    }
+
+    @Override
+    public String getName() {
+        return "振动";
+    }
+
+    @Override
+    public String getState() {
+        if (active) return STATE_RUNNING;
+        if (requested && error != null && error.length() > 0) return STATE_UNAVAILABLE;
+        return STATE_STOPPED;
+    }
+
+    @Override
+    public String getError() {
+        return error == null ? "" : error;
+    }
+
+    @Override
+    public String getSummary() {
+        if (active) return "振动";
+        if (error != null && error.length() > 0) return "不可用: " + error;
+        return "停止";
     }
 
     public boolean isActive() {

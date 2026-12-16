@@ -20,10 +20,14 @@ import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity implements HeatState.Listener {
     private static final String PREFS = "heat_prefs";
     private static final String KEY_MODE = "mode";
+    private static final String KEY_CPU = "cpu";
+    private static final String KEY_GPU = "gpu";
     private static final String KEY_NETWORK = "network";
     private static final String KEY_VIBRATE = "vibrate";
     private static final String KEY_BRIGHT = "brightness";
@@ -31,11 +35,15 @@ public class MainActivity extends Activity implements HeatState.Listener {
     private static final String KEY_TORCH = "torch";
     private static final String KEY_DURATION = "duration";
     private static final String KEY_GUARD = "guard_progress";
+    private static final String KEY_INTENSITY = "intensity";
+    private static final String KEY_ROOT = "root_boost";
     private static final int REQUEST_NOTIFICATIONS = 1001;
     private static final int MAX_HISTORY = 60;
 
     private SharedPreferences prefs;
     private ThermalMonitor previewMonitor;
+    private ExecutorService previewExecutor;
+    private volatile boolean previewPending;
 
     private HeatGaugeView gauge;
     private SparklineView spark;
@@ -49,11 +57,16 @@ public class MainActivity extends Activity implements HeatState.Listener {
     private TextView tvBanner;
     private TextView btnStart;
     private Switch swNetwork;
+    private Switch swCpu;
+    private Switch swGpu;
     private Switch swVibrate;
     private Switch swBright;
     private Switch swSpeaker;
     private Switch swTorch;
+    private Switch swRoot;
     private SeekBar seekTemp;
+    private SeekBar seekIntensity;
+    private TextView tvIntensity;
     private View heatOverlay;
     private TextView tvOverlayTemp;
     private TextView tvOverlayStatus;
@@ -74,10 +87,14 @@ public class MainActivity extends Activity implements HeatState.Listener {
     private TextView chipDur10;
     private TextView chipDur20;
     private TextView chipDurUnlimited;
+    private TextView tabHeat;
+    private TextView tabMonitor;
+    private TextView tabBenchmark;
 
     private int selectedMode = HeatConfig.MODE_FAST;
     private int durationMin = 10;
     private int guardProgress = 5;
+    private int intensityPercent = 100;
     private boolean suppressUpdates;
     private boolean lastRunning;
     private boolean listenerRegistered;
@@ -94,6 +111,7 @@ public class MainActivity extends Activity implements HeatState.Listener {
 
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         previewMonitor = new ThermalMonitor(this);
+        previewExecutor = Executors.newSingleThreadExecutor();
         bindViews();
 
         suppressUpdates = true;
@@ -103,28 +121,7 @@ public class MainActivity extends Activity implements HeatState.Listener {
         setupListeners();
         spark.setSamples(history);
         syncFromState();
-
-        Intent launchIntent = getIntent();
-        if (launchIntent != null && launchIntent.getBooleanExtra("auto_start", false)) {
-            HeatConfig autoConfig = configFromIntent(launchIntent);
-            suppressUpdates = true;
-            applyConfigToUi(autoConfig);
-            suppressUpdates = false;
-            overlayDismissed = false;
-            startHeat();
-        }
-    }
-
-    private static HeatConfig configFromIntent(Intent intent) {
-        int mode = intent.getIntExtra(HeatService.EXTRA_MODE, HeatConfig.MODE_FAST);
-        boolean network = intent.getBooleanExtra(HeatService.EXTRA_NETWORK, false);
-        boolean vibrate = intent.getBooleanExtra(HeatService.EXTRA_VIBRATE, true);
-        boolean brightness = intent.getBooleanExtra(HeatService.EXTRA_BRIGHTNESS, true);
-        boolean speaker = intent.getBooleanExtra(HeatService.EXTRA_SPEAKER, false);
-        boolean torch = intent.getBooleanExtra(HeatService.EXTRA_TORCH, false);
-        int duration = intent.getIntExtra(HeatService.EXTRA_DURATION, 10);
-        float tempLimit = intent.getFloatExtra(HeatService.EXTRA_TEMP_LIMIT, 45f);
-        return new HeatConfig(mode, network, vibrate, brightness, speaker, torch, duration, tempLimit);
+        RecoveryManager.recoverAsync(getApplicationContext());
     }
 
     private void bindViews() {
@@ -140,11 +137,16 @@ public class MainActivity extends Activity implements HeatState.Listener {
         tvBanner = (TextView) findViewById(R.id.tvBanner);
         btnStart = (TextView) findViewById(R.id.btnStart);
         swNetwork = (Switch) findViewById(R.id.swNetwork);
+        swCpu = (Switch) findViewById(R.id.swCpu);
+        swGpu = (Switch) findViewById(R.id.swGpu);
         swVibrate = (Switch) findViewById(R.id.swVibrate);
         swBright = (Switch) findViewById(R.id.swBright);
         swSpeaker = (Switch) findViewById(R.id.swSpeaker);
         swTorch = (Switch) findViewById(R.id.swTorch);
+        swRoot = (Switch) findViewById(R.id.swRoot);
         seekTemp = (SeekBar) findViewById(R.id.seekTemp);
+        seekIntensity = (SeekBar) findViewById(R.id.seekIntensity);
+        tvIntensity = (TextView) findViewById(R.id.tvIntensity);
         heatOverlay = findViewById(R.id.heatOverlay);
         tvOverlayTemp = (TextView) findViewById(R.id.tvOverlayTemp);
         tvOverlayStatus = (TextView) findViewById(R.id.tvOverlayStatus);
@@ -165,6 +167,9 @@ public class MainActivity extends Activity implements HeatState.Listener {
         chipDur10 = (TextView) findViewById(R.id.chipDur10);
         chipDur20 = (TextView) findViewById(R.id.chipDur20);
         chipDurUnlimited = (TextView) findViewById(R.id.chipDurUnlimited);
+        tabHeat = (TextView) findViewById(R.id.tabHeat);
+        tabMonitor = (TextView) findViewById(R.id.tabMonitor);
+        tabBenchmark = (TextView) findViewById(R.id.tabBenchmark);
     }
 
     private void loadPrefs() {
@@ -174,12 +179,18 @@ public class MainActivity extends Activity implements HeatState.Listener {
             durationMin = 10;
         }
         guardProgress = Math.max(0, Math.min(11, prefs.getInt(KEY_GUARD, 5)));
+        intensityPercent = Math.max(30, Math.min(100, prefs.getInt(KEY_INTENSITY, 100)));
+        swCpu.setChecked(prefs.getBoolean(KEY_CPU, true));
+        swGpu.setChecked(prefs.getBoolean(KEY_GPU, selectedMode != HeatConfig.MODE_GENTLE));
         swNetwork.setChecked(prefs.getBoolean(KEY_NETWORK, false));
         swVibrate.setChecked(prefs.getBoolean(KEY_VIBRATE, true));
         swBright.setChecked(prefs.getBoolean(KEY_BRIGHT, true));
         swSpeaker.setChecked(prefs.getBoolean(KEY_SPEAKER, false));
         swTorch.setChecked(prefs.getBoolean(KEY_TORCH, false));
+        swRoot.setChecked(prefs.getBoolean(KEY_ROOT, false));
         seekTemp.setProgress(guardProgress);
+        seekIntensity.setProgress(intensityPercent - 30);
+        updateIntensityLabel();
         updateModeCards();
         updateDurationChips();
         updateGuardLabel();
@@ -211,6 +222,24 @@ public class MainActivity extends Activity implements HeatState.Listener {
                 swNetwork.setChecked(!swNetwork.isChecked());
             }
         };
+        View.OnClickListener cpuClick = new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                swCpu.setChecked(!swCpu.isChecked());
+            }
+        };
+        View.OnClickListener gpuClick = new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                swGpu.setChecked(!swGpu.isChecked());
+            }
+        };
+        View.OnClickListener rootClick = new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                swRoot.setChecked(!swRoot.isChecked());
+            }
+        };
         View.OnClickListener vibrateClick = new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -236,6 +265,9 @@ public class MainActivity extends Activity implements HeatState.Listener {
             }
         };
         findViewById(R.id.rowNetwork).setOnClickListener(networkClick);
+        findViewById(R.id.rowCpu).setOnClickListener(cpuClick);
+        findViewById(R.id.rowGpu).setOnClickListener(gpuClick);
+        findViewById(R.id.rowRoot).setOnClickListener(rootClick);
         findViewById(R.id.rowVibrate).setOnClickListener(vibrateClick);
         findViewById(R.id.rowBright).setOnClickListener(brightClick);
         findViewById(R.id.rowSpeaker).setOnClickListener(speakerClick);
@@ -250,10 +282,13 @@ public class MainActivity extends Activity implements HeatState.Listener {
             }
         };
         swNetwork.setOnCheckedChangeListener(switchListener);
+        swCpu.setOnCheckedChangeListener(switchListener);
+        swGpu.setOnCheckedChangeListener(switchListener);
         swVibrate.setOnCheckedChangeListener(switchListener);
         swBright.setOnCheckedChangeListener(switchListener);
         swSpeaker.setOnCheckedChangeListener(switchListener);
         swTorch.setOnCheckedChangeListener(switchListener);
+        swRoot.setOnCheckedChangeListener(switchListener);
 
         chipDur5.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -299,6 +334,43 @@ public class MainActivity extends Activity implements HeatState.Listener {
             }
         });
 
+        seekIntensity.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                intensityPercent = Math.max(30, Math.min(100, 30 + progress));
+                updateIntensityLabel();
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+                intensityPercent = Math.max(30, Math.min(100, 30 + seekBar.getProgress()));
+                updateIntensityLabel();
+                onConfigChanged();
+            }
+        });
+
+        tabHeat.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+            }
+        });
+        tabMonitor.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, MonitorActivity.class));
+            }
+        });
+        tabBenchmark.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, BenchmarkActivity.class));
+            }
+        });
+
         btnStart.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -328,6 +400,10 @@ public class MainActivity extends Activity implements HeatState.Listener {
 
     private void selectMode(int mode) {
         selectedMode = HeatConfig.clampMode(mode);
+        suppressUpdates = true;
+        swCpu.setChecked(true);
+        swGpu.setChecked(selectedMode != HeatConfig.MODE_GENTLE);
+        suppressUpdates = false;
         updateModeCards();
         onConfigChanged();
     }
@@ -374,10 +450,16 @@ public class MainActivity extends Activity implements HeatState.Listener {
         }
     }
 
+    private void updateIntensityLabel() {
+        tvIntensity.setText(intensityPercent + "%");
+    }
+
     private HeatConfig currentConfigFromUi() {
         float tempLimit = guardProgress >= 11 ? 0f : (40f + guardProgress);
-        return new HeatConfig(selectedMode, swNetwork.isChecked(), swVibrate.isChecked(),
-                swBright.isChecked(), swSpeaker.isChecked(), swTorch.isChecked(), durationMin, tempLimit);
+        return new HeatConfig(selectedMode, swCpu.isChecked(), swGpu.isChecked(),
+                swNetwork.isChecked(), swVibrate.isChecked(), swBright.isChecked(),
+                swSpeaker.isChecked(), swTorch.isChecked(), intensityPercent,
+                swRoot.isChecked(), durationMin, tempLimit);
     }
 
     private void applyConfigToUi(HeatConfig cfg) {
@@ -389,10 +471,16 @@ public class MainActivity extends Activity implements HeatState.Listener {
             guardProgress = Math.max(0, Math.min(10, Math.round(cfg.tempLimit) - 40));
         }
         swNetwork.setChecked(cfg.network);
+        swCpu.setChecked(cfg.cpuEnabled);
+        swGpu.setChecked(cfg.gpuEnabled);
         swVibrate.setChecked(cfg.vibrate);
         swBright.setChecked(cfg.maxBrightness);
         swSpeaker.setChecked(cfg.speaker);
         swTorch.setChecked(cfg.torch);
+        swRoot.setChecked(cfg.rootBoost);
+        intensityPercent = Math.max(30, Math.min(100, cfg.intensityPercent));
+        seekIntensity.setProgress(intensityPercent - 30);
+        updateIntensityLabel();
         seekTemp.setProgress(guardProgress);
         updateModeCards();
         updateDurationChips();
@@ -402,11 +490,15 @@ public class MainActivity extends Activity implements HeatState.Listener {
     private static boolean sameConfig(HeatConfig a, HeatConfig b) {
         if (a == null || b == null) return false;
         return a.mode == b.mode
+                && a.cpuEnabled == b.cpuEnabled
+                && a.gpuEnabled == b.gpuEnabled
                 && a.network == b.network
                 && a.vibrate == b.vibrate
                 && a.maxBrightness == b.maxBrightness
                 && a.speaker == b.speaker
                 && a.torch == b.torch
+                && a.intensityPercent == b.intensityPercent
+                && a.rootBoost == b.rootBoost
                 && a.durationMin == b.durationMin
                 && Math.abs(a.tempLimit - b.tempLimit) < 0.01f;
     }
@@ -414,6 +506,8 @@ public class MainActivity extends Activity implements HeatState.Listener {
     private void savePrefs(HeatConfig cfg) {
         prefs.edit()
                 .putInt(KEY_MODE, cfg.mode)
+                .putBoolean(KEY_CPU, cfg.cpuEnabled)
+                .putBoolean(KEY_GPU, cfg.gpuEnabled)
                 .putBoolean(KEY_NETWORK, cfg.network)
                 .putBoolean(KEY_VIBRATE, cfg.vibrate)
                 .putBoolean(KEY_BRIGHT, cfg.maxBrightness)
@@ -421,6 +515,8 @@ public class MainActivity extends Activity implements HeatState.Listener {
                 .putBoolean(KEY_TORCH, cfg.torch)
                 .putInt(KEY_DURATION, cfg.durationMin)
                 .putInt(KEY_GUARD, guardProgress)
+                .putInt(KEY_INTENSITY, cfg.intensityPercent)
+                .putBoolean(KEY_ROOT, cfg.rootBoost)
                 .apply();
     }
 
@@ -472,11 +568,15 @@ public class MainActivity extends Activity implements HeatState.Listener {
 
     private static void putConfig(Intent intent, HeatConfig cfg) {
         intent.putExtra(HeatService.EXTRA_MODE, cfg.mode);
+        intent.putExtra(HeatService.EXTRA_CPU, cfg.cpuEnabled);
+        intent.putExtra(HeatService.EXTRA_GPU, cfg.gpuEnabled);
         intent.putExtra(HeatService.EXTRA_NETWORK, cfg.network);
         intent.putExtra(HeatService.EXTRA_VIBRATE, cfg.vibrate);
         intent.putExtra(HeatService.EXTRA_BRIGHTNESS, cfg.maxBrightness);
         intent.putExtra(HeatService.EXTRA_SPEAKER, cfg.speaker);
         intent.putExtra(HeatService.EXTRA_TORCH, cfg.torch);
+        intent.putExtra(HeatService.EXTRA_INTENSITY, cfg.intensityPercent);
+        intent.putExtra(HeatService.EXTRA_ROOT, cfg.rootBoost);
         intent.putExtra(HeatService.EXTRA_DURATION, cfg.durationMin);
         intent.putExtra(HeatService.EXTRA_TEMP_LIMIT, cfg.tempLimit);
     }
@@ -489,19 +589,48 @@ public class MainActivity extends Activity implements HeatState.Listener {
             suppressUpdates = false;
         }
         if (!s.running) {
-            try {
-                ThermalMonitor.Reading reading = previewMonitor.read();
-                if (reading.batteryTemp > 0f) {
-                    s.batteryTemp = reading.batteryTemp;
-                    s.cpuTemp = reading.cpuTemp;
-                    s.thermalStatus = reading.thermalStatus;
-                    s.thermalLabel = reading.thermalLabel;
-                }
-            } catch (Throwable ignored) {
-            }
+            refreshPreviewAsync();
         }
         lastRunning = s.running;
         updateUi(s);
+    }
+
+    private void refreshPreviewAsync() {
+        if (previewPending || isFinishing() || isDestroyed()) return;
+        previewPending = true;
+        final ThermalMonitor monitor = previewMonitor;
+        previewExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final ThermalMonitor.Reading reading;
+                try {
+                    reading = monitor.read();
+                } catch (Throwable t) {
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            previewPending = false;
+                        }
+                    });
+                    return;
+                }
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        previewPending = false;
+                        if (isFinishing() || isDestroyed()) return;
+                        HeatState.Snapshot current = HeatState.current;
+                        if (current.running) return;
+                        current.batteryTemp = reading.batteryTemp;
+                        current.cpuTemp = reading.cpuTemp;
+                        current.gpuTemp = reading.gpuTemp;
+                        current.thermalStatus = reading.thermalStatus;
+                        current.thermalLabel = reading.thermalLabel;
+                        updateUi(current);
+                    }
+                });
+            }
+        });
     }
 
     private void updateUi(HeatState.Snapshot s) {
@@ -528,7 +657,7 @@ public class MainActivity extends Activity implements HeatState.Listener {
             tvCpuTemp.setTextColor(getColor(R.color.muted));
         }
 
-        tvThermal.setText(s.thermalLabel == null ? "未知" : s.thermalLabel);
+        tvThermal.setText(s.thermalLabel == null ? "N/A" : s.thermalLabel);
         if (s.thermalStatus < 0) {
             tvThermal.setTextColor(getColor(R.color.muted));
         } else if (s.thermalStatus == 0) {
@@ -584,10 +713,16 @@ public class MainActivity extends Activity implements HeatState.Listener {
 
     private String buildModuleSummary(HeatConfig cfg, HeatState.Snapshot s, boolean running) {
         int cores = Runtime.getRuntime().availableProcessors();
-        int threads = (running && s.cpuThreads > 0) ? s.cpuThreads : HeatConfig.threadsForMode(cfg.mode, cores);
+        LoadSettings settings = LoadSettings.from(cfg, cores);
+        int threads = (running && s.cpuThreads > 0) ? s.cpuThreads : settings.cpuThreads;
+        int duty = (running && s.cpuDutyPercent > 0) ? s.cpuDutyPercent : settings.cpuDutyPercent;
         StringBuilder sb = new StringBuilder();
-        sb.append("CPU ×").append(threads);
-        if (cfg.mode == HeatConfig.MODE_GENTLE) {
+        if (cfg.cpuEnabled) {
+            sb.append("CPU ×").append(threads).append(" · ").append(duty).append("%");
+        } else {
+            sb.append("CPU 关闭");
+        }
+        if (!cfg.gpuEnabled || settings.gpuSize <= 0) {
             sb.append("  ·  GPU 关闭");
         } else if (running && s.gpuRequested && !s.gpuActive) {
             if (s.gpuError != null && s.gpuError.length() > 0) {
@@ -601,7 +736,8 @@ public class MainActivity extends Activity implements HeatState.Listener {
         if (cfg.network) {
             sb.append("  ·  网络");
             if (running && s.networkBytes > 0L) {
-                sb.append(" ").append(formatBytes(s.networkBytes));
+                sb.append(" ").append(formatBytes(s.networkBytes)).append("/").append(formatBytes(s.networkMaxBytes));
+                if (s.networkSpeedBps > 0L) sb.append(" ").append(formatBytes(s.networkSpeedBps)).append("/s");
             }
         }
         if (cfg.vibrate) {
@@ -622,6 +758,19 @@ public class MainActivity extends Activity implements HeatState.Listener {
                 sb.append("  ·  闪光灯不可用");
             } else {
                 sb.append("  ·  闪光灯");
+            }
+        }
+        if (cfg.rootBoost) {
+            if (running) {
+                if (s.rootActive) {
+                    sb.append("  ·  Root 生效");
+                } else if (s.rootError != null && s.rootError.length() > 0) {
+                    sb.append("  ·  Root 不可用");
+                } else {
+                    sb.append("  ·  Root 授权中");
+                }
+            } else {
+                sb.append("  ·  Root 性能模式");
             }
         }
         return sb.toString();
@@ -724,6 +873,7 @@ public class MainActivity extends Activity implements HeatState.Listener {
             HeatState.removeListener(this);
             listenerRegistered = false;
         }
+        if (previewExecutor != null) previewExecutor.shutdownNow();
         super.onDestroy();
     }
 
@@ -745,7 +895,7 @@ public class MainActivity extends Activity implements HeatState.Listener {
     }
 
     private static String formatTemp(float temp) {
-        if (temp <= 0f) return "--";
+        if (Float.isNaN(temp) || temp <= 0f) return "--";
         return String.format(Locale.US, "%.1f", temp);
     }
 }

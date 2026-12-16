@@ -10,8 +10,9 @@ import android.opengl.GLES20;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
+import java.util.Locale;
 
-public final class GpuBurner {
+public final class GpuBurner implements LoadModule {
     private static final String VERTEX_SHADER =
             "attribute vec2 aPos;\n" +
             "void main() {\n" +
@@ -44,29 +45,50 @@ public final class GpuBurner {
             "    gl_FragColor = vec4(abs(sin(v)), abs(cos(v)), 0.2, 1.0);\n" +
             "}\n";
 
+    private final Object stateLock = new Object();
+    private volatile boolean requested;
     private volatile boolean running;
     private volatile boolean active;
     private volatile String error = "";
     private volatile int size = 64;
     private volatile int loops = 96;
+    private volatile int fpsLimit = 0;
+    private volatile long frameCount = 0L;
+    private volatile long firstFrameNs = 0L;
+    private volatile long lastFrameNs = 0L;
     private Thread thread;
 
-    public void start(int pbufferSize, int loopCount) {
-        stop();
-        this.size = Math.max(16, pbufferSize);
-        this.loops = Math.max(16, loopCount);
-        this.error = "";
-        this.active = false;
-        this.running = true;
-        Thread t = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                renderLoop();
-            }
-        }, "HeatGpu");
-        t.setDaemon(true);
-        thread = t;
-        t.start();
+    public void configure(LoadSettings settings) {
+        size = Math.max(16, settings.gpuSize);
+        loops = Math.max(16, settings.gpuLoops);
+        fpsLimit = Math.max(0, settings.gpuFpsLimit);
+    }
+
+    @Override
+    public void start() {
+        stopInternal(true);
+        if (thread != null && thread.isAlive()) {
+            error = "GPU 线程未退出";
+            return;
+        }
+        synchronized (stateLock) {
+            requested = true;
+            error = "";
+            active = false;
+            frameCount = 0L;
+            firstFrameNs = 0L;
+            lastFrameNs = 0L;
+            running = true;
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    renderLoop();
+                }
+            }, "HeatGpu");
+            t.setDaemon(true);
+            thread = t;
+            t.start();
+        }
     }
 
     private void renderLoop() {
@@ -121,6 +143,10 @@ public final class GpuBurner {
             if (!EGL14.eglMakeCurrent(display, surface, surface, context)) {
                 throw new RuntimeException("eglMakeCurrent failed");
             }
+            try {
+                EGL14.eglSwapInterval(display, 0);
+            } catch (Throwable ignored) {
+            }
 
             vertexShader = compileShader(GLES20.GL_VERTEX_SHADER, VERTEX_SHADER);
             String fragmentSource = FRAGMENT_SHADER_HEAD + loops + FRAGMENT_SHADER_TAIL;
@@ -149,18 +175,47 @@ public final class GpuBurner {
             int position = GLES20.glGetAttribLocation(program, "aPos");
             int timeLocation = GLES20.glGetUniformLocation(program, "uTime");
             int resLocation = GLES20.glGetUniformLocation(program, "uRes");
+            if (position < 0) {
+                throw new RuntimeException("attribute aPos not found");
+            }
+            if (resLocation < 0) {
+                throw new RuntimeException("uniform uRes not found");
+            }
             GLES20.glViewport(0, 0, s, s);
             GLES20.glEnableVertexAttribArray(position);
             GLES20.glVertexAttribPointer(position, 2, GLES20.GL_FLOAT, false, 0, vertices);
             GLES20.glUniform2f(resLocation, (float) s, (float) s);
+            GLES20.glGetError();
 
-            active = true;
+            long targetFrameNs = fpsLimit > 0 ? 1_000_000_000L / fpsLimit : 0L;
             long frame = 0L;
+            long previousFrameEnd = 0L;
             while (running) {
-                GLES20.glUniform1f(timeLocation, (float) (frame++ & 0xFFFFF));
+                if (targetFrameNs > 0L && previousFrameEnd > 0L) {
+                    long waitNs = targetFrameNs - (System.nanoTime() - previousFrameEnd);
+                    if (waitNs > 0L) {
+                        sleepNanos(waitNs);
+                        if (!running) break;
+                    }
+                }
+                if (timeLocation >= 0) {
+                    GLES20.glUniform1f(timeLocation, (float) (frame & 0xFFFFF));
+                }
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
                 GLES20.glFinish();
+                int glError = GLES20.glGetError();
+                if (glError != GLES20.GL_NO_ERROR) {
+                    throw new RuntimeException("GL error 0x" + Integer.toHexString(glError));
+                }
+                long now = System.nanoTime();
+                if (!active) {
+                    firstFrameNs = now;
+                    active = true;
+                }
+                lastFrameNs = now;
+                frameCount = ++frame;
                 EGL14.eglSwapBuffers(display, surface);
+                previousFrameEnd = System.nanoTime();
             }
         } catch (Throwable t) {
             String message = t.getMessage();
@@ -190,6 +245,26 @@ public final class GpuBurner {
                 }
             } catch (Throwable ignored) {
             }
+            synchronized (stateLock) {
+                if (thread == Thread.currentThread()) {
+                    thread = null;
+                }
+            }
+        }
+    }
+
+    private void sleepNanos(long nanos) {
+        long remaining = nanos;
+        while (running && remaining > 0L) {
+            long chunk = Math.min(remaining, 50_000_000L);
+            long ms = chunk / 1_000_000L;
+            int ns = (int) (chunk % 1_000_000L);
+            try {
+                Thread.sleep(ms, ns);
+            } catch (InterruptedException e) {
+                if (!running) return;
+            }
+            remaining -= chunk;
         }
     }
 
@@ -210,25 +285,105 @@ public final class GpuBurner {
         return shader;
     }
 
-    public void stop() {
+    private void stopInternal(boolean clearRequested) {
         running = false;
-        Thread t = thread;
-        thread = null;
+        Thread t;
+        synchronized (stateLock) {
+            t = thread;
+            if (clearRequested) requested = false;
+        }
         if (t != null) {
-            try {
-                t.join(1500L);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+            t.interrupt();
+            if (t != Thread.currentThread()) {
+                try {
+                    t.join(1200L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
             }
         }
         active = false;
+        synchronized (stateLock) {
+            if (t == null || !t.isAlive()) {
+                thread = null;
+            }
+        }
     }
 
-    public boolean isActive() {
-        return active;
+    @Override
+    public void stop() {
+        stopInternal(true);
     }
 
+    @Override
+    public boolean isRequested() {
+        return requested;
+    }
+
+    @Override
+    public boolean isRunning() {
+        return running && active;
+    }
+
+    @Override
+    public String getName() {
+        return "GPU";
+    }
+
+    @Override
+    public String getState() {
+        if (requested && running && active) return STATE_RUNNING;
+        if (requested && running) return STATE_STARTING;
+        if (error != null && error.length() > 0) return STATE_ERROR;
+        return STATE_STOPPED;
+    }
+
+    @Override
     public String getError() {
-        return error;
+        return error == null ? "" : error;
+    }
+
+    @Override
+    public String getSummary() {
+        if (active) {
+            return String.format(Locale.US, "%d² × %d · %.1f fps", size, loops, getFps());
+        }
+        if (error != null && error.length() > 0) {
+            return "不可用: " + error;
+        }
+        if (running) return "启动中";
+        return "停止";
+    }
+
+    public long getFrameCount() {
+        return frameCount;
+    }
+
+    public long getFirstFrameNs() {
+        return firstFrameNs;
+    }
+
+    public long getLastFrameNs() {
+        return lastFrameNs;
+    }
+
+    public double getFps() {
+        long first = firstFrameNs;
+        long last = lastFrameNs;
+        long frames = frameCount;
+        if (first <= 0L || last <= first || frames < 2L) return 0.0;
+        return (frames - 1L) / ((last - first) / 1_000_000_000.0);
+    }
+
+    public int getSize() {
+        return size;
+    }
+
+    public int getLoops() {
+        return loops;
+    }
+
+    public int getFpsLimit() {
+        return fpsLimit;
     }
 }

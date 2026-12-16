@@ -2,6 +2,14 @@ package com.lyrnox.heatup;
 
 import android.content.Context;
 
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Orchestrates independent load modules. Each module owns its threads and
+ * resources; a failure in one module never prevents the others from running.
+ * All lifecycle methods may block briefly and must be called off the main thread.
+ */
 public final class StressEngine {
     private final Context context;
     private final CpuBurner cpu = new CpuBurner();
@@ -10,12 +18,10 @@ public final class StressEngine {
     private final VibeBurner vibrator;
     private final SpeakerBurner speaker;
     private final TorchBurner torch;
+    private final Object lock = new Object();
 
     private volatile HeatConfig config;
-    private volatile int cpuThreads;
-    private volatile boolean gpuRequested;
-    private volatile boolean speakerRequested;
-    private volatile boolean torchRequested;
+    private volatile LoadSettings appliedSettings;
 
     public StressEngine(Context context) {
         this.context = context.getApplicationContext();
@@ -24,94 +30,207 @@ public final class StressEngine {
         this.torch = new TorchBurner(this.context);
     }
 
-    public void start(HeatConfig cfg) {
-        stop();
-        config = cfg;
-        int cores = Runtime.getRuntime().availableProcessors();
-        int threads = HeatConfig.threadsForMode(cfg.mode, cores);
-        cpuThreads = threads;
-        cpu.start(threads);
+    /**
+     * Applies a config, starting/stopping/restarting only modules whose
+     * enabled state or load parameters changed.
+     */
+    public void applyConfig(HeatConfig cfg) {
+        synchronized (lock) {
+            if (cfg == null) return;
+            int cores = Math.max(1, Runtime.getRuntime().availableProcessors());
+            LoadSettings next = LoadSettings.from(cfg, cores);
+            LoadSettings prev = appliedSettings;
 
-        if (cfg.mode == HeatConfig.MODE_FAST) {
-            gpuRequested = true;
-            gpu.start(64, 96);
-        } else if (cfg.mode == HeatConfig.MODE_EXTREME) {
-            gpuRequested = true;
-            gpu.start(128, 256);
-        } else {
-            gpuRequested = false;
-        }
+            boolean cpuParamsChanged = prev == null
+                    || prev.cpuThreads != next.cpuThreads
+                    || prev.cpuDutyPercent != next.cpuDutyPercent;
+            if (cfg.cpuEnabled) {
+                if (!cpu.isRequested() || cpuParamsChanged) {
+                    safeStop(cpu);
+                    cpu.configure(next);
+                    safeStart(cpu);
+                }
+            } else if (cpu.isRequested()) {
+                safeStop(cpu);
+            }
 
-        if (cfg.network) {
-            network.start(cfg.mode == HeatConfig.MODE_EXTREME ? 3 : 2);
-        }
-        if (cfg.vibrate) {
-            vibrator.start();
-        }
-        if (cfg.speaker) {
-            speakerRequested = true;
-            speaker.start();
-        } else {
-            speakerRequested = false;
-        }
-        if (cfg.torch) {
-            torchRequested = true;
-            torch.start();
-        } else {
-            torchRequested = false;
+            boolean gpuEnabled = cfg.gpuEnabled && next.gpuSize > 0 && next.gpuLoops > 0;
+            boolean gpuParamsChanged = prev == null
+                    || prev.gpuSize != next.gpuSize
+                    || prev.gpuLoops != next.gpuLoops
+                    || prev.gpuFpsLimit != next.gpuFpsLimit;
+            if (gpuEnabled) {
+                if (!gpu.isRequested() || gpuParamsChanged) {
+                    safeStop(gpu);
+                    gpu.configure(next);
+                    safeStart(gpu);
+                }
+            } else if (gpu.isRequested()) {
+                safeStop(gpu);
+            }
+
+            boolean netParamsChanged = prev == null
+                    || prev.networkThreads != next.networkThreads
+                    || prev.networkRateLimitBps != next.networkRateLimitBps
+                    || prev.networkMaxBytes != next.networkMaxBytes;
+            if (cfg.network) {
+                if (!network.isRequested() || netParamsChanged) {
+                    safeStop(network);
+                    network.configure(next);
+                    safeStart(network);
+                }
+            } else if (network.isRequested()) {
+                safeStop(network);
+            }
+
+            if (cfg.vibrate) {
+                if (!vibrator.isRequested()) safeStart(vibrator);
+            } else if (vibrator.isRequested()) {
+                safeStop(vibrator);
+            }
+
+            if (cfg.speaker) {
+                if (!speaker.isRequested()) safeStart(speaker);
+            } else if (speaker.isRequested()) {
+                safeStop(speaker);
+            }
+
+            if (cfg.torch) {
+                if (!torch.isRequested()) safeStart(torch);
+            } else if (torch.isRequested()) {
+                safeStop(torch);
+            }
+
+            appliedSettings = next;
+            config = cfg;
         }
     }
 
+    /** Backwards-compatible alias for applyConfig. */
+    public void start(HeatConfig cfg) {
+        applyConfig(cfg);
+    }
+
     public void stop() {
-        cpu.stop();
-        gpu.stop();
-        network.stop();
-        vibrator.stop();
-        speaker.stop();
-        torch.stop();
-        cpuThreads = 0;
-        gpuRequested = false;
-        speakerRequested = false;
-        torchRequested = false;
+        synchronized (lock) {
+            safeStop(torch);
+            safeStop(speaker);
+            safeStop(vibrator);
+            safeStop(network);
+            safeStop(gpu);
+            safeStop(cpu);
+            appliedSettings = null;
+            config = null;
+        }
+    }
+
+    private static void safeStart(LoadModule module) {
+        try {
+            module.start();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void safeStop(LoadModule module) {
+        try {
+            module.stop();
+        } catch (Throwable ignored) {
+        }
     }
 
     public HeatConfig getConfig() {
         return config;
     }
 
+    public LoadSettings getAppliedSettings() {
+        return appliedSettings;
+    }
+
+    public List<ModuleInfo> getModuleInfos() {
+        List<ModuleInfo> list = new ArrayList<ModuleInfo>();
+        addInfo(list, cpu);
+        addInfo(list, gpu);
+        addInfo(list, network);
+        addInfo(list, vibrator);
+        addInfo(list, speaker);
+        addInfo(list, torch);
+        return list;
+    }
+
+    private static void addInfo(List<ModuleInfo> list, LoadModule module) {
+        list.add(new ModuleInfo(module.getName(), module.isRequested(), module.isRunning(),
+                module.getState(), module.getError(), module.getSummary()));
+    }
+
     public int getCpuThreads() {
-        return cpuThreads;
+        return cpu.isRequested() ? cpu.getThreadCount() : 0;
+    }
+
+    public int getCpuDutyPercent() {
+        return cpu.getDutyPercent();
+    }
+
+    public long getCpuWorkUnits() {
+        return cpu.getWorkUnits();
     }
 
     public boolean isGpuRequested() {
-        return gpuRequested;
+        return gpu.isRequested();
     }
 
     public boolean isGpuActive() {
-        return gpu.isActive();
+        return gpu.isRunning();
     }
 
     public String getGpuError() {
         return gpu.getError();
     }
 
+    public long getGpuFrameCount() {
+        return gpu.getFrameCount();
+    }
+
+    public double getGpuFps() {
+        return gpu.getFps();
+    }
+
     public long getNetworkBytes() {
         return network.getBytes();
     }
 
+    public long getNetworkMaxBytes() {
+        return network.getMaxBytes();
+    }
+
+    public long getNetworkSpeedBps() {
+        return network.getSpeedBytesPerSec();
+    }
+
+    public boolean isNetworkLimitReached() {
+        return network.isLimitReached();
+    }
+
+    public boolean isVibrateRequested() {
+        return vibrator.isRequested();
+    }
+
+    public boolean isVibrateActive() {
+        return vibrator.isRunning();
+    }
+
     public boolean isSpeakerRequested() {
-        return speakerRequested;
+        return speaker.isRequested();
     }
 
     public boolean isSpeakerActive() {
-        return speaker.isActive();
+        return speaker.isRunning();
     }
 
     public boolean isTorchRequested() {
-        return torchRequested;
+        return torch.isRequested();
     }
 
     public boolean isTorchActive() {
-        return torch.isActive();
+        return torch.isRunning();
     }
 }

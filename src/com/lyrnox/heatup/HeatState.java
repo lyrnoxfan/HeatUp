@@ -1,6 +1,8 @@
 package com.lyrnox.heatup;
 
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.ArrayList;
+import java.util.List;
 
 public final class HeatState {
     public interface Listener {
@@ -16,14 +18,27 @@ public final class HeatState {
         public boolean speakerActive;
         public boolean torchRequested;
         public boolean torchActive;
+        public boolean vibrateRequested;
+        public boolean vibrateActive;
         public float batteryTemp = -1f;
         public float cpuTemp = -1f;
+        public float gpuTemp = -1f;
         public int thermalStatus = -1;
         public String thermalLabel = "未知";
         public long elapsedMs;
         public HeatConfig config;
         public long networkBytes;
+        public long networkMaxBytes;
+        public long networkSpeedBps;
+        public boolean networkLimitReached;
         public int cpuThreads;
+        public int cpuDutyPercent;
+        public double gpuFps;
+        public long gpuFrames;
+        public boolean rootRequested;
+        public boolean rootActive;
+        public String rootError = "";
+        public List<ModuleInfo> modules = new ArrayList<ModuleInfo>();
         public long updatedAt;
     }
 
@@ -55,6 +70,8 @@ public final class HeatState {
         snapshot.speakerActive = false;
         snapshot.torchRequested = false;
         snapshot.torchActive = false;
+        snapshot.vibrateRequested = false;
+        snapshot.vibrateActive = false;
         snapshot.batteryTemp = old.batteryTemp;
         snapshot.cpuTemp = old.cpuTemp;
         snapshot.thermalStatus = old.thermalStatus;
@@ -62,7 +79,17 @@ public final class HeatState {
         snapshot.elapsedMs = old.elapsedMs;
         snapshot.config = old.config;
         snapshot.networkBytes = old.networkBytes;
+        snapshot.networkMaxBytes = old.networkMaxBytes;
+        snapshot.networkSpeedBps = 0L;
+        snapshot.networkLimitReached = old.networkLimitReached;
         snapshot.cpuThreads = 0;
+        snapshot.cpuDutyPercent = old.cpuDutyPercent;
+        snapshot.gpuFps = 0.0;
+        snapshot.gpuFrames = old.gpuFrames;
+        snapshot.rootRequested = false;
+        snapshot.rootActive = false;
+        snapshot.rootError = old.rootError;
+        snapshot.modules = new ArrayList<ModuleInfo>();
         snapshot.updatedAt = System.currentTimeMillis();
         lastStopReason = reason == null ? "" : reason;
         update(snapshot);

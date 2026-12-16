@@ -8,11 +8,15 @@ import android.media.AudioTrack;
 
 import java.util.Random;
 
-public final class SpeakerBurner {
+public final class SpeakerBurner implements LoadModule {
     private static final int SAMPLE_RATE = 44100;
 
     private final Context context;
+    private volatile boolean requested;
     private volatile boolean running;
+    private volatile boolean active;
+    private volatile boolean pumpAlive;
+    private volatile String error = "";
     private volatile AudioTrack track;
     private Thread thread;
     private AudioManager audioManager;
@@ -22,8 +26,13 @@ public final class SpeakerBurner {
         this.context = context.getApplicationContext();
     }
 
-    public boolean start() {
+    @Override
+    public void start() {
         stop();
+        requested = true;
+        error = "";
+        active = false;
+        pumpAlive = false;
         try {
             audioManager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
             if (audioManager != null) {
@@ -49,7 +58,7 @@ public final class SpeakerBurner {
                     .setSampleRate(SAMPLE_RATE)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build();
-            AudioTrack audioTrack = new AudioTrack.Builder()
+            final AudioTrack audioTrack = new AudioTrack.Builder()
                     .setAudioAttributes(attributes)
                     .setAudioFormat(format)
                     .setBufferSizeInBytes(bufferSize)
@@ -58,12 +67,15 @@ public final class SpeakerBurner {
             if (audioTrack.getState() != AudioTrack.STATE_INITIALIZED) {
                 audioTrack.release();
                 restoreVolume();
-                return false;
+                error = "AudioTrack 初始化失败";
+                return;
             }
             audioTrack.setVolume(1.0f);
             audioTrack.play();
             track = audioTrack;
             running = true;
+            pumpAlive = true;
+            active = true;
             Thread t = new Thread(new Runnable() {
                 @Override
                 public void run() {
@@ -73,10 +85,12 @@ public final class SpeakerBurner {
             t.setDaemon(true);
             thread = t;
             t.start();
-            return true;
         } catch (Throwable t) {
-            stop();
-            return false;
+            error = t.getClass().getSimpleName() + ": " + String.valueOf(t.getMessage());
+            cleanupTrack();
+            restoreVolume();
+            running = false;
+            active = false;
         }
     }
 
@@ -85,26 +99,38 @@ public final class SpeakerBurner {
         Random random = new Random(20261216L);
         double phase = 0.0;
         double step = 2.0 * Math.PI * 90.0 / SAMPLE_RATE;
-        while (running) {
-            for (int i = 0; i < buffer.length; i++) {
-                double low = Math.sin(phase) * 0.55 + Math.sin(phase * 2.0) * 0.25;
-                double noise = (random.nextDouble() * 2.0 - 1.0) * 0.20;
-                double sample = Math.max(-1.0, Math.min(1.0, (low + noise) * 0.95));
-                buffer[i] = (short) (sample * 32767.0);
-                phase += step;
-                if (phase > Math.PI * 2.0) phase -= Math.PI * 2.0;
-            }
-            try {
+        try {
+            while (running) {
+                for (int i = 0; i < buffer.length; i++) {
+                    double low = Math.sin(phase) * 0.55 + Math.sin(phase * 2.0) * 0.25;
+                    double noise = (random.nextDouble() * 2.0 - 1.0) * 0.20;
+                    double sample = Math.max(-1.0, Math.min(1.0, (low + noise) * 0.95));
+                    buffer[i] = (short) (sample * 32767.0);
+                    phase += step;
+                    if (phase > Math.PI * 2.0) phase -= Math.PI * 2.0;
+                }
                 int written = audioTrack.write(buffer, 0, buffer.length);
-                if (written < 0) break;
-            } catch (Throwable t) {
-                break;
+                if (written < 0) {
+                    if (running) {
+                        error = "AudioTrack write error " + written;
+                        running = false;
+                        active = false;
+                    }
+                    break;
+                }
             }
+        } catch (Throwable t) {
+            if (running) {
+                error = t.getClass().getSimpleName() + ": " + String.valueOf(t.getMessage());
+                running = false;
+                active = false;
+            }
+        } finally {
+            pumpAlive = false;
         }
     }
 
-    public void stop() {
-        running = false;
+    private void cleanupTrack() {
         AudioTrack current = track;
         track = null;
         if (current != null) {
@@ -121,15 +147,25 @@ public final class SpeakerBurner {
             } catch (Throwable ignored) {
             }
         }
+    }
+
+    @Override
+    public void stop() {
+        running = false;
+        requested = false;
+        cleanupTrack();
         Thread t = thread;
         thread = null;
         if (t != null) {
+            t.interrupt();
             try {
-                t.join(350L);
+                t.join(400L);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
         }
+        active = false;
+        pumpAlive = false;
         restoreVolume();
     }
 
@@ -143,7 +179,41 @@ public final class SpeakerBurner {
         previousVolume = -1;
     }
 
+    @Override
+    public boolean isRequested() {
+        return requested;
+    }
+
+    @Override
+    public boolean isRunning() {
+        return running && active && pumpAlive;
+    }
+
+    @Override
+    public String getName() {
+        return "扬声器";
+    }
+
+    @Override
+    public String getState() {
+        if (isRunning()) return STATE_RUNNING;
+        if (requested && error != null && error.length() > 0) return STATE_UNAVAILABLE;
+        return STATE_STOPPED;
+    }
+
+    @Override
+    public String getError() {
+        return error == null ? "" : error;
+    }
+
+    @Override
+    public String getSummary() {
+        if (isRunning()) return "扬声器 90Hz";
+        if (error != null && error.length() > 0) return "不可用: " + error;
+        return "停止";
+    }
+
     public boolean isActive() {
-        return running && track != null;
+        return isRunning();
     }
 }

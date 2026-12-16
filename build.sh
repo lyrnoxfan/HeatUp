@@ -17,9 +17,13 @@ else
 fi
 
 if [ -z "${ANDROID_JAR:-}" ]; then
-  if [ -f "$SDK/platforms/android-34/android.jar" ]; then
-    ANDROID_JAR="$SDK/platforms/android-34/android.jar"
-  else
+  for api in 36 35 34; do
+    if [ -f "$SDK/platforms/android-$api/android.jar" ]; then
+      ANDROID_JAR="$SDK/platforms/android-$api/android.jar"
+      break
+    fi
+  done
+  if [ -z "${ANDROID_JAR:-}" ]; then
     ANDROID_JAR="$(ls "$SDK"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -1 || true)"
   fi
 fi
@@ -31,7 +35,13 @@ if [ -n "${JAVA_HOME:-}" ] && [ -d "$JAVA_HOME/bin" ]; then
   export PATH="$JAVA_HOME/bin:$PATH"
 fi
 
-AAPT2="$BT/aapt2"
+if [ -z "${AAPT2:-}" ]; then
+  if [ -x /opt/aapt2-new/aapt2-run ]; then
+    AAPT2=/opt/aapt2-new/aapt2-run
+  else
+    AAPT2="$BT/aapt2"
+  fi
+fi
 DX="$BT/dx"
 D8="$BT/d8"
 ZIPALIGN="${ZIPALIGN:-$(command -v zipalign || true)}"
@@ -47,7 +57,7 @@ for tool in "$AAPT2" "$ANDROID_JAR" "$ZIPALIGN" "$APKSIGNER"; do
 done
 
 APP_NAME="HeatUp"
-VERSION="1.1.0"
+VERSION="2.0.0"
 BUILD_DIR="$ROOT/build"
 DIST_DIR="$ROOT/dist"
 KEYSTORE="$ROOT/keystore/heatup.p12"
@@ -55,7 +65,8 @@ KEY_ALIAS="heatup"
 KEY_PASS="heatup123"
 
 rm -rf "$BUILD_DIR" "$ROOT/gen"
-mkdir -p "$BUILD_DIR/classes" "$BUILD_DIR/gen" "$DIST_DIR" "$ROOT/gen"
+mkdir -p "$BUILD_DIR/classes" "$BUILD_DIR/gen" "$DIST_DIR" "$ROOT/gen" "$ROOT/assets"
+cp "$ROOT/tools/heatup_root.sh" "$ROOT/assets/heatup_root.sh"
 
 echo "[1/7] Compiling resources with aapt2..."
 "$AAPT2" compile --dir res -o "$BUILD_DIR/res.zip"
@@ -66,6 +77,7 @@ echo "[2/7] Linking resources and generating R.java..."
   -I "$ANDROID_JAR" \
   --manifest AndroidManifest.xml \
   --java "$ROOT/gen" \
+  -A "$ROOT/assets" \
   --auto-add-overlay \
   "$BUILD_DIR/res.zip"
 

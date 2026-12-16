@@ -6,12 +6,15 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.util.Log;
 
 import java.util.Locale;
 
@@ -21,11 +24,15 @@ public class HeatService extends Service {
     public static final String ACTION_STOP = "com.lyrnox.heatup.action.STOP";
 
     public static final String EXTRA_MODE = "mode";
+    public static final String EXTRA_CPU = "cpu";
+    public static final String EXTRA_GPU = "gpu";
     public static final String EXTRA_NETWORK = "network";
     public static final String EXTRA_VIBRATE = "vibrate";
     public static final String EXTRA_BRIGHTNESS = "brightness";
     public static final String EXTRA_SPEAKER = "speaker";
     public static final String EXTRA_TORCH = "torch";
+    public static final String EXTRA_INTENSITY = "intensity";
+    public static final String EXTRA_ROOT = "root";
     public static final String EXTRA_DURATION = "duration";
     public static final String EXTRA_TEMP_LIMIT = "temp_limit";
 
@@ -33,13 +40,21 @@ public class HeatService extends Service {
     private static final int NOTIFICATION_ID = 1201;
     private static final long TICK_MS = 500L;
 
-    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private HandlerThread workerThread;
+    private Handler workerHandler;
 
     private StressEngine engine;
     private ThermalMonitor monitor;
+    private PerformanceController performance;
     private PowerManager.WakeLock wakeLock;
-    private HeatConfig config;
+
+    private volatile HeatConfig config;
     private volatile boolean running;
+    private volatile boolean cleanupDone;
+    private volatile boolean rootRequested;
+    private volatile boolean rootActive;
+    private volatile String rootError = "";
     private long startedAt;
     private int hotCount;
     private int severeCount;
@@ -51,9 +66,27 @@ public class HeatService extends Service {
         public void run() {
             if (!running) return;
             onTick();
-            if (running) {
-                handler.postDelayed(this, TICK_MS);
+            if (running && workerHandler != null) {
+                workerHandler.postDelayed(this, TICK_MS);
             }
+        }
+    };
+
+    private final Runnable stopUiRunnable = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } catch (Throwable ignored) {
+            }
+            NotificationManager manager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (manager != null) {
+                try {
+                    manager.cancel(NOTIFICATION_ID);
+                } catch (Throwable ignored) {
+                }
+            }
+            stopSelf();
         }
     };
 
@@ -62,6 +95,10 @@ public class HeatService extends Service {
         super.onCreate();
         engine = new StressEngine(this);
         monitor = new ThermalMonitor(this);
+        performance = new PerformanceController(this);
+        workerThread = new HandlerThread("HeatWorker");
+        workerThread.start();
+        workerHandler = new Handler(workerThread.getLooper());
         createNotificationChannel();
     }
 
@@ -69,18 +106,13 @@ public class HeatService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) {
-            if (running) {
-                stopWithReason("已手动停止");
-            } else {
-                stopSelf();
-            }
+            requestStop("已手动停止");
             return START_NOT_STICKY;
         }
         if (!ACTION_START.equals(action) && !ACTION_UPDATE.equals(action)) {
             return START_NOT_STICKY;
         }
-
-        HeatConfig newConfig = readConfig(intent);
+        final HeatConfig newConfig = readConfig(intent);
         if (!running) {
             if (!ACTION_START.equals(action)) {
                 return START_NOT_STICKY;
@@ -88,30 +120,86 @@ public class HeatService extends Service {
             config = newConfig;
             startedAt = SystemClock.elapsedRealtime();
             running = true;
+            cleanupDone = false;
             stopReason = "";
             hotCount = 0;
             severeCount = 0;
             tickCount = 0;
+            rootRequested = newConfig.rootBoost;
+            rootActive = false;
+            rootError = "";
             HeatState.lastStopReason = "";
+            Log.i("HeatUpService", "start mode=" + newConfig.mode + " root=" + newConfig.rootBoost
+                    + " cpu=" + newConfig.cpuEnabled + " gpu=" + newConfig.gpuEnabled
+                    + " net=" + newConfig.network + " intensity=" + newConfig.intensityPercent);
             acquireWakeLock();
-            startForeground(NOTIFICATION_ID, buildNotification("正在启动升温引擎…"));
-            engine.start(config);
-            handler.removeCallbacks(tickRunnable);
-            handler.post(tickRunnable);
-        } else {
-            boolean loadChanged = config == null
-                    || config.mode != newConfig.mode
-                    || config.network != newConfig.network
-                    || config.vibrate != newConfig.vibrate
-                    || config.speaker != newConfig.speaker
-                    || config.torch != newConfig.torch;
-            config = newConfig;
-            if (loadChanged) {
-                engine.start(config);
+            startForegroundCompat(buildNotification("正在启动升温引擎…"));
+            if (workerHandler != null) {
+                workerHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        startEngineOnWorker();
+                    }
+                });
             }
-            onTick();
+        } else {
+            config = newConfig;
+            if (workerHandler != null) {
+                workerHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        updateConfigOnWorker(newConfig);
+                    }
+                });
+            }
         }
         return START_NOT_STICKY;
+    }
+
+    private void startEngineOnWorker() {
+        if (!running) return;
+        try {
+            RecoveryManager.recoverBlocking(this);
+        } catch (Throwable ignored) {
+        }
+        if (!running) return;
+        engine.applyConfig(config);
+        applyRootIfNeeded(config);
+        if (workerHandler != null) {
+            workerHandler.removeCallbacks(tickRunnable);
+            workerHandler.post(tickRunnable);
+        }
+    }
+
+    private void updateConfigOnWorker(HeatConfig newConfig) {
+        if (!running) return;
+        engine.applyConfig(newConfig);
+        if (newConfig.rootBoost) {
+            if (!rootRequested && !rootActive) applyRootIfNeeded(newConfig);
+        } else {
+            restoreRootIfNeeded();
+        }
+        rootRequested = newConfig.rootBoost;
+    }
+
+    private void applyRootIfNeeded(HeatConfig cfg) {
+        if (cfg == null || !cfg.rootBoost) return;
+        rootRequested = true;
+        RootController.resetRootCache();
+        RootController.Result r = performance.apply(android.os.Process.myPid());
+        rootActive = r.success && performance.isActive();
+        rootError = r.success ? "" : r.message;
+    }
+
+    private void restoreRootIfNeeded() {
+        if (rootActive || performance.isActive() || RootStateManager.isActive(this)) {
+            RootController.Result r = performance.restore();
+            if (!r.success) {
+                rootError = r.message;
+            }
+        }
+        rootActive = false;
+        rootRequested = false;
     }
 
     private void onTick() {
@@ -123,19 +211,32 @@ public class HeatService extends Service {
         snapshot.running = true;
         snapshot.batteryTemp = reading.batteryTemp;
         snapshot.cpuTemp = reading.cpuTemp;
+        snapshot.gpuTemp = reading.gpuTemp;
         snapshot.thermalStatus = reading.thermalStatus;
         snapshot.thermalLabel = reading.thermalLabel;
         snapshot.elapsedMs = elapsed;
         snapshot.config = config;
         snapshot.cpuThreads = engine.getCpuThreads();
+        snapshot.cpuDutyPercent = engine.getCpuDutyPercent();
         snapshot.gpuRequested = engine.isGpuRequested();
         snapshot.gpuActive = engine.isGpuActive();
         snapshot.gpuError = engine.getGpuError();
+        snapshot.gpuFps = engine.getGpuFps();
+        snapshot.gpuFrames = engine.getGpuFrameCount();
+        snapshot.networkBytes = engine.getNetworkBytes();
+        snapshot.networkMaxBytes = engine.getNetworkMaxBytes();
+        snapshot.networkSpeedBps = engine.getNetworkSpeedBps();
+        snapshot.networkLimitReached = engine.isNetworkLimitReached();
+        snapshot.vibrateRequested = engine.isVibrateRequested();
+        snapshot.vibrateActive = engine.isVibrateActive();
         snapshot.speakerRequested = engine.isSpeakerRequested();
         snapshot.speakerActive = engine.isSpeakerActive();
         snapshot.torchRequested = engine.isTorchRequested();
         snapshot.torchActive = engine.isTorchActive();
-        snapshot.networkBytes = engine.getNetworkBytes();
+        snapshot.rootRequested = rootRequested;
+        snapshot.rootActive = rootActive;
+        snapshot.rootError = rootError;
+        snapshot.modules = engine.getModuleInfos();
         snapshot.updatedAt = System.currentTimeMillis();
         HeatState.update(snapshot);
 
@@ -148,8 +249,7 @@ public class HeatService extends Service {
             stopWithReason("已达到最长运行时间 " + config.durationMin + " 分钟，已自动停止");
             return;
         }
-
-        if (config.tempLimit > 0f && reading.batteryTemp > 0f) {
+        if (config.tempLimit > 0f && !Float.isNaN(reading.batteryTemp)) {
             if (reading.batteryTemp >= config.tempLimit) {
                 hotCount++;
             } else {
@@ -162,7 +262,6 @@ public class HeatService extends Service {
         } else {
             hotCount = 0;
         }
-
         if (reading.thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE) {
             severeCount++;
             if (severeCount >= 3) {
@@ -174,27 +273,84 @@ public class HeatService extends Service {
         }
     }
 
-    private void stopWithReason(String reason) {
+    private void requestStop(String reason) {
         if (!running) {
-            stopSelf();
+            mainHandler.post(stopUiRunnable);
             return;
         }
+        if (stopReason == null || stopReason.length() == 0) stopReason = reason;
+        running = false;
+        if (workerHandler != null) {
+            workerHandler.removeCallbacks(tickRunnable);
+            workerHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    String why = stopReason == null || stopReason.length() == 0 ? "已手动停止" : stopReason;
+                    cleanupOnWorker(why);
+                    mainHandler.post(stopUiRunnable);
+                }
+            });
+        } else {
+            cleanupSynchronously("已手动停止");
+            mainHandler.post(stopUiRunnable);
+        }
+    }
+
+    private void stopWithReason(String reason) {
+        if (!running) return;
         stopReason = reason;
         running = false;
-        handler.removeCallbacks(tickRunnable);
-        stopSelf();
+        if (workerHandler != null) {
+            workerHandler.removeCallbacks(tickRunnable);
+        }
+        cleanupOnWorker(reason);
+        mainHandler.post(stopUiRunnable);
+    }
+
+    private void cleanupOnWorker(String reason) {
+        if (cleanupDone) return;
+        cleanupDone = true;
+        running = false;
+        Log.i("HeatUpService", "cleanup reason=" + reason + " rootActive=" + rootActive
+                + " rootError=" + rootError);
+        if (workerHandler != null) workerHandler.removeCallbacks(tickRunnable);
+        try {
+            engine.stop();
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (rootActive || performance.isActive() || RootStateManager.isActive(this)) {
+                RootController.Result r = performance.restore();
+                if (!r.success) rootError = r.message;
+            }
+        } catch (Throwable t) {
+            rootError = t.getClass().getSimpleName();
+        }
+        rootActive = false;
+        rootRequested = false;
+        releaseWakeLock();
+        HeatState.setStopped(reason);
+    }
+
+    private void cleanupSynchronously(String reason) {
+        cleanupOnWorker(reason);
     }
 
     private HeatConfig readConfig(Intent intent) {
         int mode = intent.getIntExtra(EXTRA_MODE, HeatConfig.MODE_FAST);
+        boolean cpu = intent.getBooleanExtra(EXTRA_CPU, true);
+        boolean gpu = intent.getBooleanExtra(EXTRA_GPU, HeatConfig.clampMode(mode) != HeatConfig.MODE_GENTLE);
         boolean network = intent.getBooleanExtra(EXTRA_NETWORK, false);
         boolean vibrate = intent.getBooleanExtra(EXTRA_VIBRATE, true);
         boolean brightness = intent.getBooleanExtra(EXTRA_BRIGHTNESS, true);
         boolean speaker = intent.getBooleanExtra(EXTRA_SPEAKER, false);
         boolean torch = intent.getBooleanExtra(EXTRA_TORCH, false);
+        int intensity = intent.getIntExtra(EXTRA_INTENSITY, 100);
+        boolean root = intent.getBooleanExtra(EXTRA_ROOT, false);
         int duration = intent.getIntExtra(EXTRA_DURATION, 10);
         float tempLimit = intent.getFloatExtra(EXTRA_TEMP_LIMIT, 45f);
-        return new HeatConfig(mode, network, vibrate, brightness, speaker, torch, duration, tempLimit);
+        return new HeatConfig(mode, cpu, gpu, network, vibrate, brightness, speaker, torch,
+                intensity, root, duration, tempLimit);
     }
 
     private void updateNotification(float batteryTemp, long elapsed) {
@@ -217,12 +373,10 @@ public class HeatService extends Service {
         openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         PendingIntent openPending = PendingIntent.getActivity(
                 this, 0, openIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-
         Intent stopIntent = new Intent(this, HeatService.class);
         stopIntent.setAction(ACTION_STOP);
         PendingIntent stopPending = PendingIntent.getService(
                 this, 1, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-
         Notification.Builder builder;
         if (Build.VERSION.SDK_INT >= 26) {
             builder = new Notification.Builder(this, CHANNEL_ID);
@@ -239,10 +393,16 @@ public class HeatService extends Service {
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .addAction(R.drawable.ic_stat_heat, "停止升温", stopPending);
-        if (Build.VERSION.SDK_INT >= 21) {
-            builder.setColor(0xFFFF6A2A);
-        }
+        builder.setColor(0xFFFF6A2A);
         return builder.build();
+    }
+
+    private void startForegroundCompat(Notification notification) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        } else {
+            startForeground(NOTIFICATION_ID, notification);
+        }
     }
 
     private void createNotificationChannel() {
@@ -265,25 +425,21 @@ public class HeatService extends Service {
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HeatUp:stress");
                 wakeLock.setReferenceCounted(false);
             }
-            if (!wakeLock.isHeld()) {
-                wakeLock.acquire();
-            }
+            if (!wakeLock.isHeld()) wakeLock.acquire();
         } catch (Throwable ignored) {
         }
     }
 
     private void releaseWakeLock() {
         try {
-            if (wakeLock != null && wakeLock.isHeld()) {
-                wakeLock.release();
-            }
+            if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         } catch (Throwable ignored) {
         }
         wakeLock = null;
     }
 
     private static String formatTemp(float temp) {
-        if (temp <= 0f) return "--";
+        if (Float.isNaN(temp) || temp <= 0f) return "--";
         return String.format(Locale.US, "%.1f", temp);
     }
 
@@ -292,9 +448,7 @@ public class HeatService extends Service {
         long hours = totalSeconds / 3600L;
         long minutes = (totalSeconds % 3600L) / 60L;
         long seconds = totalSeconds % 60L;
-        if (hours > 0L) {
-            return String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds);
-        }
+        if (hours > 0L) return String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds);
         return String.format(Locale.US, "%02d:%02d", minutes, seconds);
     }
 
@@ -306,19 +460,20 @@ public class HeatService extends Service {
 
     @Override
     public void onDestroy() {
-        handler.removeCallbacks(tickRunnable);
-        boolean wasRunning = running;
-        running = false;
-        if (engine != null) {
-            try {
-                engine.stop();
-            } catch (Throwable ignored) {
+        if (workerHandler != null) workerHandler.removeCallbacks(tickRunnable);
+        if (!cleanupDone) {
+            running = false;
+            final String reason = stopReason == null || stopReason.length() == 0 ? "已手动停止" : stopReason;
+            if (workerHandler != null && workerThread != null && workerThread.isAlive()) {
+                workerHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        cleanupOnWorker(reason);
+                    }
+                });
+            } else {
+                cleanupOnWorker(reason);
             }
-        }
-        releaseWakeLock();
-        String reason = (stopReason == null || stopReason.length() == 0) ? "已手动停止" : stopReason;
-        if (wasRunning || (stopReason != null && stopReason.length() > 0)) {
-            HeatState.setStopped(reason);
         }
         try {
             stopForeground(STOP_FOREGROUND_REMOVE);
@@ -331,6 +486,7 @@ public class HeatService extends Service {
             } catch (Throwable ignored) {
             }
         }
+        if (workerThread != null) workerThread.quitSafely();
         super.onDestroy();
     }
 

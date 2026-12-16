@@ -21,6 +21,7 @@ public class SparklineView extends View {
     private final Path fillPath = new Path();
 
     private float[] data = new float[0];
+    private String hintText = "等待温度曲线";
 
     public SparklineView(Context context) {
         super(context);
@@ -65,6 +66,11 @@ public class SparklineView extends View {
         invalidate();
     }
 
+    public void setHint(String text) {
+        hintText = text == null ? "" : text;
+        invalidate();
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
@@ -80,7 +86,7 @@ public class SparklineView extends View {
         canvas.drawLine(dp(2f), gridY2, width - dp(2f), gridY2, gridPaint);
 
         if (data.length < 2) {
-            canvas.drawText("等待温度曲线", width / 2f, height / 2f + dp(3.5f), hintPaint);
+            canvas.drawText(hintText, width / 2f, height / 2f + dp(3.5f), hintPaint);
             return;
         }
 

@@ -2,6 +2,7 @@
 /build/
 /gen/
 /dist/
+/assets/
 *.apk
 *.idsig
 
