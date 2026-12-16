@@ -1,0 +1,22 @@
+# Build outputs
+/build/
+/gen/
+/dist/
+*.apk
+*.idsig
+
+# Signing material
+/keystore/
+*.jks
+*.p12
+*.keystore
+
+# IDE / local
+.gradle/
+.idea/
+local.properties
+*.iml
+
+# Misc
+.DS_Store
+*.log
