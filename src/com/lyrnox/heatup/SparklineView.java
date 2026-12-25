@@ -53,15 +53,11 @@ public class SparklineView extends View {
     }
 
     public void setSamples(List<Float> samples) {
-        if (samples == null || samples.isEmpty()) {
-            data = new float[0];
-        } else {
-            float[] copy = new float[samples.size()];
-            for (int i = 0; i < copy.length; i++) {
-                Float value = samples.get(i);
-                copy[i] = value == null ? 0f : value;
-            }
-            data = copy;
+        int size = samples == null ? 0 : samples.size();
+        if (data.length != size) data = new float[size];
+        for (int i = 0; i < size; i++) {
+            Float value = samples.get(i);
+            data[i] = value == null ? 0f : value;
         }
         invalidate();
     }
@@ -69,6 +65,14 @@ public class SparklineView extends View {
     public void setHint(String text) {
         hintText = text == null ? "" : text;
         invalidate();
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        float top = dp(7f);
+        fillPaint.setShader(new LinearGradient(0f, top, 0f, Math.max(top + 1f, h - top),
+                0x55FF6A2A, 0x00FF6A2A, Shader.TileMode.CLAMP));
     }
 
     @Override
@@ -132,8 +136,6 @@ public class SparklineView extends View {
         fillPath.lineTo(left, bottom);
         fillPath.close();
 
-        fillPaint.setShader(new LinearGradient(0f, top, 0f, bottom,
-                0x55FF6A2A, 0x00FF6A2A, Shader.TileMode.CLAMP));
         canvas.drawPath(fillPath, fillPaint);
         canvas.drawPath(linePath, linePaint);
         canvas.drawCircle(lastX, lastY, dp(3f), dotPaint);

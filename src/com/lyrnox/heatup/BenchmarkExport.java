@@ -1,5 +1,7 @@
 package com.lyrnox.heatup;
 
+import static com.lyrnox.heatup.ExportValues.*;
+
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.List;
@@ -8,7 +10,7 @@ import java.util.Map;
 
 /** Pure JSON/CSV serialization for benchmark results (JVM-testable). */
 public final class BenchmarkExport {
-    public static final String APP_VERSION = "2.1.2";
+    public static final String APP_VERSION = AppVersion.NAME;
 
     private BenchmarkExport() {
     }
@@ -16,10 +18,10 @@ public final class BenchmarkExport {
     public static String toJson(List<BenchmarkResult> results, Map<String, String> device,
                                 long exportedAtMs) {
         StringBuilder sb = new StringBuilder(8192);
+        SimpleDateFormat iso = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US);
         sb.append("{\n  \"app\": \"HeatUp\",\n  \"version\": ").append(str(APP_VERSION)).append(",\n");
         sb.append("  \"exportedAtMs\": ").append(exportedAtMs).append(",\n");
-        sb.append("  \"exportedAt\": ").append(str(new SimpleDateFormat(
-                "yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(new Date(exportedAtMs)))).append(",\n");
+        sb.append("  \"exportedAt\": ").append(str(iso.format(new Date(exportedAtMs)))).append(",\n");
         sb.append("  \"device\": {");
         if (device != null) {
             int i = 0;
@@ -35,8 +37,7 @@ public final class BenchmarkExport {
             sb.append("    {\"name\": ").append(str(r.name))
                     .append(", \"category\": ").append(str(r.category))
                     .append(", \"timestampMs\": ").append(r.timestampMs)
-                    .append(", \"timestamp\": ").append(str(new SimpleDateFormat(
-                            "yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(new Date(r.timestampMs))))
+                    .append(", \"timestamp\": ").append(str(iso.format(new Date(r.timestampMs))))
                     .append(", \"success\": ").append(r.success)
                     .append(", \"error\": ").append(str(r.error))
                     .append(", \"rounds\": ").append(r.rounds)
@@ -139,40 +140,4 @@ public final class BenchmarkExport {
         return sb.toString();
     }
 
-    private static String num(double v) {
-        return (Double.isNaN(v) || Double.isInfinite(v)) ? "null" : String.format(Locale.US, "%.6g", v);
-    }
-
-    private static String numCsv(double v) {
-        return (Double.isNaN(v) || Double.isInfinite(v)) ? "" : String.format(Locale.US, "%.6g", v);
-    }
-
-    private static String str(String s) {
-        if (s == null) return "\"\"";
-        StringBuilder sb = new StringBuilder(s.length() + 2);
-        sb.append('"');
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            switch (c) {
-                case '"': sb.append("\\\""); break;
-                case '\\': sb.append("\\\\"); break;
-                case '\n': sb.append("\\n"); break;
-                case '\r': sb.append("\\r"); break;
-                case '\t': sb.append("\\t"); break;
-                default:
-                    if (c < 0x20) sb.append(String.format(Locale.US, "\\u%04x", (int) c));
-                    else sb.append(c);
-            }
-        }
-        sb.append('"');
-        return sb.toString();
-    }
-
-    private static String csv(String s) {
-        if (s == null) return "";
-        if (s.indexOf(',') >= 0 || s.indexOf('"') >= 0 || s.indexOf('\n') >= 0 || s.indexOf('\r') >= 0) {
-            return "\"" + s.replace("\"", "\"\"") + "\"";
-        }
-        return s;
-    }
 }

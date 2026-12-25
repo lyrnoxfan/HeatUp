@@ -28,6 +28,7 @@ public final class BenchmarkEngine {
     public static final int MAX_ROUNDS = 5;
     public static final int MAX_STORAGE_MB = 512;
     public static final long STORAGE_RESERVE_BYTES = 64L * 1024L * 1024L;
+    private static final AtomicBoolean STORAGE_BUSY = new AtomicBoolean();
 
     public interface Listener {
         void onProgress(String phase, String detail);
@@ -94,7 +95,7 @@ public final class BenchmarkEngine {
             if (listener != null) listener.onProgress("CPU 初始化", "JIT 预热中");
             long initNs = 0L;
             long warmStart = System.nanoTime();
-            sink ^= cpuWorkChunk(200000L, 7L);
+            if (!isCancelled(cancelled)) sink ^= cpuWorkChunk(200000L, 7L);
             initNs += System.nanoTime() - warmStart;
             long formalNs = 0L;
             long totalUnitsSum = 0L;
@@ -125,7 +126,7 @@ public final class BenchmarkEngine {
                         public void run() {
                             ready.countDown();
                             try {
-                                if (!start.await(5, TimeUnit.SECONDS)) return;
+                                start.await(); // coordinator releases this gate even on setup failure
                             } catch (InterruptedException e) {
                                 Thread.currentThread().interrupt();
                                 return;
@@ -154,10 +155,10 @@ public final class BenchmarkEngine {
                 }
                 try {
                     for (Thread t : workers) t.start();
-                    if (!ready.await(5, TimeUnit.SECONDS)) {
+                    if (!ready.await(5, TimeUnit.SECONDS) || isCancelled(cancelled)) {
                         stop.set(true);
                         start.countDown();
-                        result.error = "CPU 线程初始化超时";
+                        result.error = isCancelled(cancelled) ? "已取消" : "CPU 线程初始化超时";
                         aborted = true;
                         joinAll(workers, 1000L);
                         break;
@@ -190,14 +191,19 @@ public final class BenchmarkEngine {
                     boolean wasCancelled = isCancelled(cancelled);
                     stop.set(true);
                     long endWallNs = System.nanoTime();
-                    joinAll(workers, 1500L);
+                    boolean stopped = joinAll(workers, 1500L);
                     formalNs += Math.max(0L, endWallNs - startNs);
-                    if (wasCancelled) {
+                    if (wasCancelled || isCancelled(cancelled)) {
                         result.error = "已取消";
                         aborted = true;
                         break;
                     }
                     long units = roundUnits.get();
+                    if (!stopped || units == 0L) {
+                        result.error = !stopped ? "CPU 线程退出超时" : "CPU 无有效工作量";
+                        aborted = true;
+                        break;
+                    }
                     totalUnitsSum += units;
                     double elapsed = Math.max(0.001, (endWallNs - startNs) / 1_000_000_000.0);
                     double rate = units / elapsed;
@@ -207,7 +213,8 @@ public final class BenchmarkEngine {
                     stop.set(true);
                     start.countDown();
                     joinAll(workers, 1000L);
-                    result.error = "CPU 线程错误: " + describe(t);
+                    if (t instanceof InterruptedException) Thread.currentThread().interrupt();
+                    result.error = isCancelled(cancelled) ? "已取消" : "CPU 线程错误: " + describe(t);
                     aborted = true;
                     break;
                 }
@@ -278,7 +285,6 @@ public final class BenchmarkEngine {
         long initNs = 0L;
         long formalNs = 0L;
         List<Double> sustainedValues = new ArrayList<Double>();
-        List<List<Float>> sustainedCurves = new ArrayList<List<Float>>();
         boolean anySuccess = false;
         try {
             outer:
@@ -326,7 +332,7 @@ public final class BenchmarkEngine {
                         long lastSampleNs = startNs;
                         long lastSampleFrames = startFrames;
                         List<Float> curve = new ArrayList<Float>();
-                        while (!isCancelled(cancelled) && System.nanoTime() < endNs) {
+                        while (!isCancelled(cancelled) && burner.isRunning() && System.nanoTime() < endNs) {
                             sleepQuiet(50L);
                             long now = System.nanoTime();
                             if (now - lastSampleNs >= 1_000_000_000L) {
@@ -348,6 +354,11 @@ public final class BenchmarkEngine {
                         long endFrames = burner.getFrameCount();
                         if (wasCancelled) {
                             result.error = "已取消";
+                            break outer;
+                        }
+                        if (!burner.isRunning() || endFrames <= startFrames) {
+                            String error = burner.getError();
+                            result.error = "GPU 测试失败: " + (error.isEmpty() ? "渲染中断或无新帧" : error);
                             break outer;
                         }
                         formalNs += Math.max(0L, endTimeNs - startNs);
@@ -376,7 +387,6 @@ public final class BenchmarkEngine {
                                 + fmt(BenchmarkStats.variationPercent(values)) + "%"));
                 if (isLast) {
                     sustainedValues.addAll(values);
-                    sustainedCurves.addAll(curves);
                     result.curve.addAll(averageCurves(curves));
                 }
             }
@@ -434,6 +444,7 @@ public final class BenchmarkEngine {
         result.params.put("bufferMB", String.valueOf(len * 4L / 1048576L));
         try {
             if (listener != null) listener.onProgress("内存初始化", "分配 " + (len * 4L / 1048576L) + " MB");
+            if (isCancelled(cancelled)) throw new InterruptedException();
             long initStart = System.nanoTime();
             final int[] array = new int[len];
             for (int i = 0; i < len; i += 4096) array[i] = i;
@@ -522,7 +533,7 @@ public final class BenchmarkEngine {
             }
         } catch (Throwable t) {
             result.success = false;
-            result.error = describe(t);
+            result.error = isCancelled(cancelled) ? "已取消" : describe(t);
         }
         if (listener != null) listener.onResult(result);
         return result;
@@ -552,6 +563,12 @@ public final class BenchmarkEngine {
                 + "临时目录为应用私有 cacheDir/heatup_bench，测试结束自动删除文件并清理旧临时文件。";
         File dir = new File(context.getCacheDir(), "heatup_bench");
         File file = null;
+        // Stale-file cleanup must not unlink another Activity's active run.
+        if (isCancelled(cancelled) || !STORAGE_BUSY.compareAndSet(false, true)) {
+            result.error = isCancelled(cancelled) ? "已取消" : "存储测试正在运行";
+            if (listener != null) listener.onResult(result);
+            return result;
+        }
         try {
             long initStart = System.nanoTime();
             if (!dir.exists() && !dir.mkdirs()) {
@@ -562,7 +579,8 @@ public final class BenchmarkEngine {
             File[] stale = dir.listFiles();
             if (stale != null) {
                 for (File old : stale) {
-                    if (old != null && old.isFile() && !old.delete()) {
+                    if (old != null && old.getName().startsWith("run_") && old.getName().endsWith(".tmp")
+                            && old.isFile() && !old.delete()) {
                         result.note += " 旧临时文件删除失败: " + old.getName();
                     }
                 }
@@ -599,28 +617,17 @@ public final class BenchmarkEngine {
                             + " 轮 · 顺序写 " + clampedMb + " MB");
                 }
                 long roundStart = System.nanoTime();
-                FileOutputStream out = null;
                 long written = 0L;
-                long t1;
-                try {
-                    out = new FileOutputStream(file);
-                    long t0 = System.nanoTime();
-                    while (written < sizeBytes) {
+                long t0, t1;
+                try (FileOutputStream out = new FileOutputStream(file)) {
+                    t0 = System.nanoTime();
+                    while (written < sizeBytes && !isCancelled(cancelled)) {
                         int len = (int) Math.min(block.length, sizeBytes - written);
                         out.write(block, 0, len);
                         written += len;
-                        if (isCancelled(cancelled)) break;
                     }
-                    out.flush();
-                    out.getFD().sync();
+                    if (!isCancelled(cancelled)) out.getFD().sync();
                     t1 = System.nanoTime();
-                } finally {
-                    if (out != null) {
-                        try {
-                            out.close();
-                        } catch (Throwable ignored) {
-                        }
-                    }
                 }
                 if (isCancelled(cancelled)) {
                     result.error = "已取消";
@@ -628,13 +635,11 @@ public final class BenchmarkEngine {
                     break;
                 }
                 if (listener != null) listener.onProgress("存储测试", "第 " + roundNo + "/" + nRounds + " 轮 · 顺序读");
-                FileInputStream in = null;
                 long readTotal = 0L;
                 long checksum = 0L;
                 long t2;
                 long t3;
-                try {
-                    in = new FileInputStream(file);
+                try (FileInputStream in = new FileInputStream(file)) {
                     t2 = System.nanoTime();
                     int n;
                     while ((n = in.read(readBuf)) > 0) {
@@ -643,13 +648,6 @@ public final class BenchmarkEngine {
                         if (isCancelled(cancelled)) break;
                     }
                     t3 = System.nanoTime();
-                } finally {
-                    if (in != null) {
-                        try {
-                            in.close();
-                        } catch (Throwable ignored) {
-                        }
-                    }
                 }
                 sink ^= checksum;
                 if (isCancelled(cancelled)) {
@@ -657,11 +655,13 @@ public final class BenchmarkEngine {
                     aborted = true;
                     break;
                 }
+                if (readTotal != sizeBytes) {
+                    result.error = "存储测试读取长度不符";
+                    break;
+                }
                 if (listener != null) listener.onProgress("存储测试", "第 " + roundNo + "/" + nRounds + " 轮 · 随机 4KB");
-                RandomAccessFile raf = null;
                 double seqW, seqR, randW, randR;
-                try {
-                    raf = new RandomAccessFile(file, "rw");
+                try (RandomAccessFile raf = new RandomAccessFile(file, "rw")) {
                     int x = 0x13579B;
                     long maxOffset = Math.max(0L, sizeBytes - blockSize);
                     long t4 = System.nanoTime();
@@ -675,7 +675,7 @@ public final class BenchmarkEngine {
                         raf.write(block, 0, blockSize);
                         if ((i & 255) == 0 && isCancelled(cancelled)) break;
                     }
-                    raf.getFD().sync();
+                    if (!isCancelled(cancelled)) raf.getFD().sync();
                     long t5 = System.nanoTime();
                     if (isCancelled(cancelled)) {
                         result.error = "已取消";
@@ -698,17 +698,10 @@ public final class BenchmarkEngine {
                     long t7 = System.nanoTime();
                     sink ^= checksum;
                     formalNs += Math.max(0L, t7 - roundStart);
-                    seqW = (written / 1048576.0) / Math.max(1e-9, (t1 - roundStart) / 1e9);
+                    seqW = (written / 1048576.0) / Math.max(1e-9, (t1 - t0) / 1e9);
                     seqR = (readTotal / 1048576.0) / Math.max(1e-9, (t3 - t2) / 1e9);
                     randW = randomOps / Math.max(1e-9, (t5 - t4) / 1e9);
                     randR = randomOps / Math.max(1e-9, (t7 - t6) / 1e9);
-                } finally {
-                    if (raf != null) {
-                        try {
-                            raf.close();
-                        } catch (Throwable ignored) {
-                        }
-                    }
                 }
                 if (isCancelled(cancelled)) {
                     result.error = "已取消";
@@ -739,17 +732,18 @@ public final class BenchmarkEngine {
             result.note += " 临时目录: " + dir.getAbsolutePath();
         } catch (Throwable t) {
             result.success = false;
-            result.error = describe(t);
+            result.error = isCancelled(cancelled) ? "已取消" : describe(t);
         } finally {
-            if (file != null && file.exists()) {
-                if (!file.delete()) {
+            try {
+                if (file != null && file.exists() && !file.delete()) {
                     result.note += " 临时文件删除失败: " + file.getAbsolutePath();
                 }
-            }
-            try {
                 File[] remaining = dir.listFiles();
                 if (remaining != null && remaining.length == 0) dir.delete();
-            } catch (Throwable ignored) {
+            } catch (SecurityException e) {
+                result.note += " 临时文件清理失败: " + describe(e);
+            } finally {
+                STORAGE_BUSY.set(false);
             }
         }
         if (listener != null) listener.onResult(result);
@@ -792,7 +786,7 @@ public final class BenchmarkEngine {
     }
 
     private static boolean isCancelled(AtomicBoolean cancelled) {
-        return cancelled != null && cancelled.get();
+        return (cancelled != null && cancelled.get()) || Thread.currentThread().isInterrupted();
     }
 
     private static void sleepQuiet(long ms) {
@@ -803,22 +797,27 @@ public final class BenchmarkEngine {
         }
     }
 
-    private static void joinAll(Thread[] threads, long timeoutMs) {
-        long deadline = System.currentTimeMillis() + timeoutMs;
+    private static boolean joinAll(Thread[] threads, long timeoutMs) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
         for (Thread t : threads) {
             if (t == null) continue;
-            long remaining = deadline - System.currentTimeMillis();
+            long remaining = deadline - System.nanoTime();
             if (remaining <= 0L) break;
             try {
-                t.join(remaining);
+                TimeUnit.NANOSECONDS.timedJoin(t, remaining);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 break;
             }
         }
+        boolean stopped = true;
         for (Thread t : threads) {
-            if (t != null && t.isAlive()) t.interrupt();
+            if (t != null && t.isAlive()) {
+                t.interrupt();
+                stopped = false;
+            }
         }
+        return stopped;
     }
 
     private static String joinDoubles(List<Double> values) {

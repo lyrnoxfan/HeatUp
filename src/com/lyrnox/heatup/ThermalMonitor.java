@@ -6,6 +6,7 @@ import android.content.IntentFilter;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.PowerManager;
+import android.os.SystemClock;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -55,7 +56,8 @@ public final class ThermalMonitor {
         File zoneDir;
         File tempFile;
         String type;
-        String typeError;
+        String category;
+        File modeFile;
     }
 
     private final Context context;
@@ -73,7 +75,9 @@ public final class ThermalMonitor {
     public void rescan() {
         synchronized (zones) {
             zones.clear();
-            cachedSensors.clear();
+            synchronized (cachedSensors) {
+                cachedSensors.clear();
+            }
             zonesScanned = false;
             lastScanMs = 0L;
         }
@@ -87,10 +91,22 @@ public final class ThermalMonitor {
     }
 
     public Reading read() {
+        Reading r = readProtection();
+        readSensors(r, false);
+        return r;
+    }
+
+    /** Service/dashboard only: skip unrelated sysfs nodes and full sensor records. */
+    public Reading readSummary() {
+        Reading r = readProtection();
+        readSensors(r, true);
+        return r;
+    }
+
+    public Reading readProtection() {
         Reading r = new Reading();
         r.sampledAtMs = System.currentTimeMillis();
         readBattery(r);
-        readSensors(r);
         readThermalStatus(r);
         return r;
     }
@@ -134,17 +150,23 @@ public final class ThermalMonitor {
         r.batteryReason = "无可用电池温度源";
     }
 
-    private void readSensors(Reading r) {
+    private void readSensors(Reading r, boolean summary) {
         scanZones();
-        List<ThermalSensor> sensors = new ArrayList<ThermalSensor>();
+        List<ThermalSensor> sensors = r.sensors;
+        float[] best = new float[5];
+        String[] bestSource = new String[5];
+        java.util.Arrays.fill(best, Float.NaN);
+        java.util.Arrays.fill(bestSource, "N/A");
         List<Zone> snapshot;
         synchronized (zones) {
             snapshot = new ArrayList<Zone>(zones);
         }
         for (Zone zone : snapshot) {
-            String type = zone.type == null ? "" : zone.type.trim();
-            String category = ThermalClassifier.classify(type);
-            DeviceInspector.TextResult modeResult = DeviceInspector.readTextResult(new File(zone.zoneDir, "mode"));
+            String type = zone.type;
+            String category = zone.category;
+            int index = categoryIndex(category);
+            if (summary && (index < 0 || index > 2)) continue;
+            DeviceInspector.TextResult modeResult = DeviceInspector.readTextResult(zone.modeFile);
             String mode = modeResult.text.length() == 0 ? "unknown" : modeResult.text;
             DeviceInspector.FloatResult tempResult = zone.tempFile == null
                     ? new DeviceInspector.FloatResult(Float.NaN, "temp 文件不存在")
@@ -169,29 +191,19 @@ public final class ThermalMonitor {
                 if (Float.isNaN(tempC)) reason = "无效温度值 raw=" + raw;
             }
             String source = "sysfs:" + (zone.tempFile == null ? zone.zoneDir.getAbsolutePath() : zone.tempFile.getAbsolutePath());
+            if (index >= 0 && !Float.isNaN(tempC) && (Float.isNaN(best[index]) || tempC > best[index])) {
+                best[index] = tempC;
+                bestSource[index] = source + " (" + type + ")";
+            }
+            if (summary) continue;
             sensors.add(new ThermalSensor(zone.id, zone.zoneDir.getAbsolutePath(),
                     zone.tempFile == null ? "" : zone.tempFile.getAbsolutePath(),
                     type, category, mode, readable, status, raw, tempC, source, reason));
         }
-        synchronized (cachedSensors) {
-            cachedSensors.clear();
-            cachedSensors.addAll(sensors);
-        }
-        r.sensors = sensors;
-
-        float[] best = new float[5];
-        String[] bestSource = new String[5];
-        for (int i = 0; i < best.length; i++) {
-            best[i] = Float.NaN;
-            bestSource[i] = "N/A";
-        }
-        for (ThermalSensor sensor : sensors) {
-            if (!sensor.isValid()) continue;
-            int index = categoryIndex(sensor.category);
-            if (index < 0) continue;
-            if (Float.isNaN(best[index]) || sensor.tempC > best[index]) {
-                best[index] = sensor.tempC;
-                bestSource[index] = sensor.source + " (" + sensor.type + ")";
+        if (!summary) {
+            synchronized (cachedSensors) {
+                cachedSensors.clear();
+                cachedSensors.addAll(sensors);
             }
         }
         int cpuIndex = categoryIndex(ThermalClassifier.CAT_CPU);
@@ -246,8 +258,7 @@ public final class ThermalMonitor {
     }
 
     private void scanZones() {
-        long now = System.currentTimeMillis();
-        if (zonesScanned && now - lastScanMs < 30000L) return;
+        long now = SystemClock.elapsedRealtime();
         synchronized (zones) {
             if (zonesScanned && now - lastScanMs < 30000L) return;
             try {
@@ -275,8 +286,9 @@ public final class ThermalMonitor {
                     zone.tempFile = new File(child, "temp");
                     DeviceInspector.TextResult typeResult =
                             DeviceInspector.readTextResult(new File(child, "type"));
-                    zone.type = typeResult.text;
-                    zone.typeError = typeResult.error;
+                    zone.type = typeResult.text.trim();
+                    zone.category = ThermalClassifier.classify(zone.type);
+                    zone.modeFile = new File(child, "mode");
                     discovered.add(zone);
                 }
                 zones.clear();

@@ -77,10 +77,10 @@ public final class DeviceInspector {
     public final String androidRelease;
     public final int sdkInt;
 
-    private DeviceInspector(List<CpuPolicy> cpuPolicies, GpuNodes gpu, int cores,
-                            String hardware, String manufacturer, String model,
-                            String socModel, String kernelVersion,
-                            String androidRelease, int sdkInt) {
+    DeviceInspector(List<CpuPolicy> cpuPolicies, GpuNodes gpu, int cores,
+                    String hardware, String manufacturer, String model,
+                    String socModel, String kernelVersion,
+                    String androidRelease, int sdkInt) {
         this.cpuPolicies = Collections.unmodifiableList(cpuPolicies);
         this.gpu = gpu;
         this.cores = cores;

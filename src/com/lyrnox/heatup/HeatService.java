@@ -51,51 +51,36 @@ public class HeatService extends Service {
 
     private volatile HeatConfig config;
     private volatile boolean running;
-    private volatile boolean cleanupDone;
+    private volatile boolean cleanupDone = true;
+    private boolean destroyed;
+    private int latestStartId;
     private volatile boolean rootRequested;
     private volatile boolean rootActive;
     private volatile String rootError = "";
     private volatile String rootMessage = "";
     private long startedAt;
-    private int hotCount;
-    private int severeCount;
+    private HeatGuard guard;
     private long tickCount;
-    private String stopReason = "";
 
     private final Runnable tickRunnable = new Runnable() {
         @Override
         public void run() {
             if (!running) return;
-            onTick();
+            try {
+                onTick();
+            } catch (RuntimeException e) {
+                Log.e("HeatUpService", "tick failed", e);
+                requestStop("监测异常，已停止保护");
+            }
             if (running && workerHandler != null) {
                 workerHandler.postDelayed(this, TICK_MS);
             }
         }
     };
 
-    private final Runnable stopUiRunnable = new Runnable() {
-        @Override
-        public void run() {
-            if (running || !cleanupDone) return;
-            try {
-                stopForeground(STOP_FOREGROUND_REMOVE);
-            } catch (Throwable ignored) {
-            }
-            NotificationManager manager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-            if (manager != null) {
-                try {
-                    manager.cancel(NOTIFICATION_ID);
-                } catch (Throwable ignored) {
-                }
-            }
-            stopSelf();
-        }
-    };
-
     @Override
     public void onCreate() {
         super.onCreate();
-        engine = new StressEngine(this);
         monitor = new ThermalMonitor(this);
         performance = new PerformanceController(this);
         workerThread = new HandlerThread("HeatWorker");
@@ -105,8 +90,15 @@ public class HeatService extends Service {
     }
 
     @Override
-    public int onStartCommand(Intent intent, int flags, int startId) {
+    public synchronized int onStartCommand(Intent intent, int flags, int startId) {
+        latestStartId = startId;
         String action = intent == null ? null : intent.getAction();
+        // Never revive a worker while it is restoring the previous run's resources.
+        if (!running && !cleanupDone) return START_NOT_STICKY;
+        if (!running && !ACTION_START.equals(action)) {
+            stopSelfResult(startId);
+            return START_NOT_STICKY;
+        }
         if (ACTION_STOP.equals(action)) {
             requestStop("已手动停止");
             return START_NOT_STICKY;
@@ -116,52 +108,58 @@ public class HeatService extends Service {
         }
         final HeatConfig newConfig = readConfig(intent);
         if (!running) {
-            if (!ACTION_START.equals(action)) {
+            config = newConfig;
+            try {
+                startForegroundCompat(buildNotification("正在检查温度与负载…"));
+            } catch (RuntimeException e) {
+                Log.e("HeatUpService", "foreground start failed", e);
+                HeatState.setStopped("前台服务启动失败：" + e.getClass().getSimpleName());
+                stopSelfResult(startId);
                 return START_NOT_STICKY;
             }
-            config = newConfig;
             startedAt = SystemClock.elapsedRealtime();
+            engine = new StressEngine(this);
             running = true;
             cleanupDone = false;
-            stopReason = "";
-            hotCount = 0;
-            severeCount = 0;
+            guard = new HeatGuard();
             tickCount = 0;
-            rootRequested = newConfig.rootBoost;
+            rootRequested = false;
             rootActive = false;
             rootError = "";
             rootMessage = "";
-            HeatState.lastStopReason = "";
+            HeatState.setStarting(newConfig);
             Log.i("HeatUpService", "start mode=" + newConfig.mode + " root=" + newConfig.rootBoost
                     + " cpu=" + newConfig.cpuEnabled + " gpu=" + newConfig.gpuEnabled
                     + " net=" + newConfig.network + " intensity=" + newConfig.intensityPercent);
             acquireWakeLock();
-            startForegroundCompat(buildNotification("正在启动升温引擎…"));
-            if (workerHandler != null) {
-                workerHandler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        startEngineOnWorker();
-                    }
-                });
-            }
+            postConfig(newConfig, true);
         } else {
-            config = newConfig;
-            if (workerHandler != null) {
-                workerHandler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        updateConfigOnWorker(newConfig);
-                    }
-                });
+            if (config.rootBoost != newConfig.rootBoost || HeatState.current.starting) {
+                HeatState.setReconfiguring(newConfig);
             }
+            config = newConfig;
+            postConfig(newConfig, false);
         }
         return START_NOT_STICKY;
     }
 
-    private void startEngineOnWorker() {
-        cleanupDone = false;
-        if (!running) return;
+    private void postConfig(final HeatConfig requested, final boolean initial) {
+        workerHandler.post(new Runnable() {
+            @Override public void run() {
+                if (!running) return;
+                try {
+                    if (initial) recoverOnWorker();
+                    if (!running || requested != config) return;
+                    updateConfigOnWorker(requested);
+                } catch (RuntimeException e) {
+                    Log.e("HeatUpService", "configuration failed", e);
+                    requestStop("负载配置失败：" + e.getClass().getSimpleName());
+                }
+            }
+        });
+    }
+
+    private void recoverOnWorker() {
         try {
             RootController.Result rec = RecoveryManager.recoverBlocking(this);
             if (!rec.success) {
@@ -175,26 +173,31 @@ public class HeatService extends Service {
             rootError = t.getClass().getSimpleName() + ": " + t.getMessage();
             Log.w("HeatUpService", "recovery exception: " + rootError);
         }
-        if (!running) return;
-        engine.applyConfig(config);
-        if (!running) return;
-        applyRootIfNeeded(config);
-        if (!running) return;
-        if (workerHandler != null) {
-            workerHandler.removeCallbacks(tickRunnable);
-            workerHandler.post(tickRunnable);
-        }
     }
 
     private void updateConfigOnWorker(HeatConfig newConfig) {
-        if (!running) return;
-        engine.applyConfig(newConfig);
-        if (newConfig.rootBoost) {
-            if (!rootRequested && !rootActive) applyRootIfNeeded(newConfig);
-        } else {
-            restoreRootIfNeeded();
+        // Permission dialogs and restore can block. Never leave load running unmonitored.
+        if (rootRequested != newConfig.rootBoost) {
+            if (engine.getConfig() != null) engine.stop();
+            if (newConfig.rootBoost) {
+                if (!preflight(newConfig)) return;
+                applyRootIfNeeded(newConfig);
+            } else {
+                restoreRootIfNeeded();
+            }
         }
-        rootRequested = newConfig.rootBoost;
+        if (!running || newConfig != config || !preflight(newConfig)) return;
+        engine.applyConfig(newConfig);
+        workerHandler.removeCallbacks(tickRunnable);
+        if (running) workerHandler.post(tickRunnable);
+    }
+
+    private boolean preflight(HeatConfig cfg) {
+        ThermalMonitor.Reading r = monitor.readProtection();
+        String reason = guard.stopReason(cfg, SystemClock.elapsedRealtime() - startedAt,
+                r.batteryTemp, r.thermalStatus, true);
+        if (reason != null) requestStop(reason);
+        return running && cfg == config;
     }
 
     private void applyRootIfNeeded(HeatConfig cfg) {
@@ -220,17 +223,18 @@ public class HeatService extends Service {
     }
 
     private void onTick() {
-        if (!running || config == null) return;
+        if (!running || config == null || engine.getConfig() == null) return;
         ThermalMonitor.Reading reading;
         try {
-            reading = monitor.read();
+            reading = monitor.readSummary();
         } catch (Throwable t) {
             Log.w("HeatUpService", "thermal read failed: " + t.getClass().getSimpleName());
             reading = new ThermalMonitor.Reading();
         }
         long elapsed = SystemClock.elapsedRealtime() - startedAt;
 
-        HeatState.Snapshot snapshot = new HeatState.Snapshot();
+        if (!running) return;
+        final HeatState.Snapshot snapshot = new HeatState.Snapshot();
         snapshot.running = true;
         snapshot.batteryTemp = reading.batteryTemp;
         snapshot.cpuTemp = reading.cpuTemp;
@@ -238,7 +242,7 @@ public class HeatService extends Service {
         snapshot.thermalStatus = reading.thermalStatus;
         snapshot.thermalLabel = reading.thermalLabel;
         snapshot.elapsedMs = elapsed;
-        snapshot.config = config;
+        snapshot.config = engine.getConfig();
         snapshot.cpuThreads = engine.getCpuThreads();
         snapshot.cpuDutyPercent = engine.getCpuDutyPercent();
         snapshot.gpuRequested = engine.isGpuRequested();
@@ -262,77 +266,40 @@ public class HeatService extends Service {
         snapshot.rootMessage = rootMessage;
         snapshot.modules = engine.getModuleInfos();
         snapshot.updatedAt = System.currentTimeMillis();
-        HeatState.update(snapshot);
+        mainHandler.post(new Runnable() {
+            @Override public void run() {
+                // Preserve the last reading that triggered protection, but never undo a stop.
+                if (!HeatState.current.stopping && !cleanupDone && snapshot.config == config) {
+                    HeatState.update(snapshot);
+                }
+            }
+        });
+
+        String reason = guard.stopReason(config, elapsed, reading.batteryTemp, reading.thermalStatus, false);
+        if (reason != null) {
+            requestStop(reason);
+            return;
+        }
 
         tickCount++;
         if (tickCount == 1 || tickCount % 4 == 0) {
             updateNotification(reading.batteryTemp, elapsed);
         }
-
-        if (config.durationMin > 0 && elapsed >= config.durationMin * 60000L) {
-            stopWithReason("已达到最长运行时间 " + config.durationMin + " 分钟，已自动停止");
-            return;
-        }
-        if (config.tempLimit > 0f && !Float.isNaN(reading.batteryTemp)) {
-            if (reading.batteryTemp >= config.tempLimit) {
-                hotCount++;
-            } else {
-                hotCount = 0;
-            }
-            if (hotCount >= 3) {
-                stopWithReason("电池温度达到 " + formatTemp(reading.batteryTemp) + "°C，已自动停止保护");
-                return;
-            }
-        } else {
-            hotCount = 0;
-        }
-        if (reading.thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE) {
-            severeCount++;
-            if (severeCount >= 3) {
-                stopWithReason("系统热状态达到「" + reading.thermalLabel + "」，已自动停止保护");
-                return;
-            }
-        } else {
-            severeCount = 0;
-        }
     }
 
-    private void requestStop(String reason) {
-        if (!running) {
-            if (cleanupDone) mainHandler.post(stopUiRunnable);
-            return;
-        }
-        if (stopReason == null || stopReason.length() == 0) stopReason = reason;
-        running = false;
-        if (workerHandler != null) {
-            workerHandler.removeCallbacks(tickRunnable);
-            workerHandler.post(new Runnable() {
-                @Override
-                public void run() {
-                    String why = stopReason == null || stopReason.length() == 0 ? "已手动停止" : stopReason;
-                    cleanupOnWorker(why);
-                }
-            });
-        } else {
-            cleanupSynchronously("已手动停止");
-            if (cleanupDone) mainHandler.post(stopUiRunnable);
-        }
-    }
-
-    private void stopWithReason(String reason) {
+    private synchronized void requestStop(final String reason) {
         if (!running) return;
-        stopReason = reason;
         running = false;
-        if (workerHandler != null) {
-            workerHandler.removeCallbacks(tickRunnable);
-        }
-        cleanupOnWorker(reason);
+        workerHandler.removeCallbacks(tickRunnable);
+        mainHandler.post(new Runnable() {
+            @Override public void run() { HeatState.setStopping(); }
+        });
+        if (!workerHandler.post(new Runnable() {
+            @Override public void run() { cleanupOnWorker(reason); }
+        })) cleanupOnWorker(reason);
     }
 
-    private void cleanupOnWorker(String reason) {
-        if (cleanupDone) return;
-        cleanupDone = true;
-        running = false;
+    private void cleanupOnWorker(final String reason) {
         Log.i("HeatUpService", "cleanup reason=" + reason + " rootActive=" + rootActive
                 + " rootError=" + rootError);
         if (workerHandler != null) workerHandler.removeCallbacks(tickRunnable);
@@ -353,19 +320,18 @@ public class HeatService extends Service {
             Log.w("HeatUpService", "root restore exception: " + rootError);
         }
         rootActive = performance.isActive();
-        if (!running) {
-            rootRequested = false;
-            releaseWakeLock();
-            HeatState.setStopped(reason);
-            mainHandler.post(stopUiRunnable);
-        } else {
-            // A new start request arrived while the old cleanup was running.
-            rootRequested = config != null && config.rootBoost;
-        }
-    }
-
-    private void cleanupSynchronously(String reason) {
-        cleanupOnWorker(reason);
+        rootRequested = false;
+        final long totalBytes = engine.getNetworkBytes();
+        releaseWakeLock();
+        mainHandler.post(new Runnable() {
+            @Override public void run() {
+                cleanupDone = true;
+                HeatState.setStopped(reason, totalBytes);
+                if (destroyed) return;
+                stopForeground(STOP_FOREGROUND_REMOVE);
+                stopSelfResult(latestStartId);
+            }
+        });
     }
 
     private HeatConfig readConfig(Intent intent) {
@@ -492,21 +458,8 @@ public class HeatService extends Service {
 
     @Override
     public void onDestroy() {
-        if (workerHandler != null) workerHandler.removeCallbacks(tickRunnable);
-        if (!cleanupDone) {
-            running = false;
-            final String reason = stopReason == null || stopReason.length() == 0 ? "已手动停止" : stopReason;
-            if (workerHandler != null && workerThread != null && workerThread.isAlive()) {
-                workerHandler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        cleanupOnWorker(reason);
-                    }
-                });
-            } else {
-                cleanupOnWorker(reason);
-            }
-        }
+        destroyed = true;
+        requestStop("服务已结束");
         try {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } catch (Throwable ignored) {

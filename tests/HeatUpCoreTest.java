@@ -451,7 +451,7 @@ public final class HeatUpCoreTest {
         String json = BenchmarkExport.toJson(list, device, 1700000002000L);
         String csv = BenchmarkExport.toCsv(list, device, 1700000002000L);
         check(json.contains("\"app\": \"HeatUp\""), "json app");
-        check(json.contains("\"version\": \"2.1.2\""), "json version");
+        check(json.contains("\"version\": \"" + AppVersion.NAME + "\""), "json version");
         check(json.contains("CPU \\\"quoted\\\""), "json escaping quote");
         check(json.contains("\"median\": null"), "json null for NaN");
         check(csv.startsWith("timestamp_iso,timestamp_ms,app_version"), "csv header");

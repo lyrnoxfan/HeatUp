@@ -57,15 +57,15 @@ for tool in "$AAPT2" "$ANDROID_JAR" "$ZIPALIGN" "$APKSIGNER"; do
 done
 
 APP_NAME="HeatUp"
-VERSION="2.1.2"
-BUILD_DIR="$ROOT/build"
+BUILD_DIR="$ROOT/build/apk"
 DIST_DIR="$ROOT/dist"
 KEYSTORE="$ROOT/keystore/heatup.p12"
 KEY_ALIAS="heatup"
-KEY_PASS="heatup123"
+export HEATUP_KEY_PASS="${HEATUP_KEY_PASS:-heatup123}"
 
 rm -rf "$BUILD_DIR" "$ROOT/gen"
-mkdir -p "$BUILD_DIR/classes" "$BUILD_DIR/gen" "$DIST_DIR" "$ROOT/gen" "$ROOT/assets"
+mkdir -p "$BUILD_DIR/classes" "$DIST_DIR" "$ROOT/gen" "$ROOT/assets"
+VERSION="$(python3 tools/version.py "$ROOT/gen/AppVersion.java")"
 cp "$ROOT/tools/heatup_root.sh" "$ROOT/assets/heatup_root.sh"
 
 echo "[1/7] Compiling resources with aapt2..."
@@ -82,21 +82,20 @@ echo "[2/7] Linking resources and generating R.java..."
   "$BUILD_DIR/res.zip"
 
 echo "[3/7] Compiling Java sources..."
-SOURCES_FILE="$BUILD_DIR/sources.txt"
-find "$ROOT/gen" "$ROOT/src" -name '*.java' | sort > "$SOURCES_FILE"
+mapfile -d '' -t SOURCES < <(find "$ROOT/gen" "$ROOT/src" -name '*.java' -print0 | sort -z)
 javac -source 8 -target 8 -encoding UTF-8 \
   -bootclasspath "$ANDROID_JAR" \
   -classpath "$ANDROID_JAR" \
   -d "$BUILD_DIR/classes" \
-  @"$SOURCES_FILE"
+  "${SOURCES[@]}"
 
 echo "[4/7] Converting bytecode to classes.dex..."
 if [ -x "$DX" ]; then
   "$DX" --dex --min-sdk-version=24 --output="$BUILD_DIR/classes.dex" "$BUILD_DIR/classes"
 elif [ -x "$D8" ]; then
   mkdir -p "$BUILD_DIR/dex"
-  find "$BUILD_DIR/classes" -name '*.class' | sort > "$BUILD_DIR/classes.txt"
-  "$D8" --min-api 24 --lib "$ANDROID_JAR" --output "$BUILD_DIR/dex" $(cat "$BUILD_DIR/classes.txt")
+  mapfile -d '' -t CLASSES < <(find "$BUILD_DIR/classes" -name '*.class' -print0 | sort -z)
+  "$D8" --min-api 24 --lib "$ANDROID_JAR" --output "$BUILD_DIR/dex" "${CLASSES[@]}"
   cp "$BUILD_DIR/dex/classes.dex" "$BUILD_DIR/classes.dex"
 else
   echo "Neither dx nor d8 found in $BT" >&2
@@ -123,8 +122,8 @@ if [ ! -f "$KEYSTORE" ]; then
   keytool -genkeypair -noprompt \
     -keystore "$KEYSTORE" \
     -storetype PKCS12 \
-    -storepass "$KEY_PASS" \
-    -keypass "$KEY_PASS" \
+    -storepass:env HEATUP_KEY_PASS \
+    -keypass:env HEATUP_KEY_PASS \
     -alias "$KEY_ALIAS" \
     -keyalg RSA \
     -keysize 2048 \
@@ -136,8 +135,8 @@ OUT="$DIST_DIR/${APP_NAME}-v${VERSION}.apk"
 "$APKSIGNER" sign \
   --ks "$KEYSTORE" \
   --ks-type PKCS12 \
-  --ks-pass "pass:$KEY_PASS" \
-  --key-pass "pass:$KEY_PASS" \
+  --ks-pass env:HEATUP_KEY_PASS \
+  --key-pass env:HEATUP_KEY_PASS \
   --ks-key-alias "$KEY_ALIAS" \
   --v1-signing-enabled true \
   --v2-signing-enabled true \

@@ -72,6 +72,8 @@
                 android:id="@+id/tvStatus"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:gravity="center"
                 android:background="@drawable/bg_chip"
                 android:paddingStart="14dp"
                 android:paddingTop="6dp"
@@ -603,7 +605,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="2dp"
-                        android:text="持续下载数据，会消耗流量"
+                        android:text="持续下载，无流量上限，建议使用 Wi-Fi"
                         android:textColor="@color/muted2"
                         android:textSize="10sp" />
                 </LinearLayout>
@@ -1076,7 +1078,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="9dp"
                 android:lineSpacingExtra="2dp"
-                android:text="达到阈值自动停止；取下手机壳并保持通风，升温更快。"
+                android:text="启用保护时，温度已达阈值或无法读取将暂停启动；运行中连续 3 次超温或读数缺失将自动停止。"
                 android:textColor="@color/muted2"
                 android:textSize="10sp" />
         </LinearLayout>
@@ -1115,7 +1117,7 @@
             android:layout_marginTop="12dp"
             android:gravity="center"
             android:lineSpacingExtra="2dp"
-            android:text="插上充电器并保持本界面在前台，升温更快；高温会加速电池老化，达到保护阈值会自动停止。"
+            android:text="保持通风。运行时可从顶部或通知栏停止；系统热状态达到严重时将立即停止。"
             android:textColor="@color/muted2"
             android:textSize="10sp" />
     </LinearLayout>

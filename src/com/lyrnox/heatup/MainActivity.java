@@ -44,6 +44,13 @@ public class MainActivity extends Activity implements HeatState.Listener {
     private ThermalMonitor previewMonitor;
     private ExecutorService previewExecutor;
     private volatile boolean previewPending;
+    private final Runnable previewTick = new Runnable() {
+        @Override public void run() {
+            if (!listenerRegistered || HeatState.current.running) return;
+            refreshPreviewAsync();
+            gauge.postDelayed(this, 5000L);
+        }
+    };
 
     private HeatGaugeView gauge;
     private SparklineView spark;
@@ -121,24 +128,23 @@ public class MainActivity extends Activity implements HeatState.Listener {
 
         setupListeners();
         spark.setSamples(history);
-        syncFromState();
         recoverRootAsync();
     }
 
     private void recoverRootAsync() {
-        if (!RootStateManager.needsRecovery(getApplicationContext())) return;
+        if (HeatState.current.running || !RootStateManager.needsRecovery(getApplicationContext())) return;
         final android.content.Context app = getApplicationContext();
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
-                    RecoveryManager.recoverBlocking(app);
+                    RecoveryManager.recoverIfIdle(app);
                 } catch (Throwable ignored) {
                 }
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
-                        if (!isFinishing() && !isDestroyed() && !HeatState.current.running) {
+                        if (listenerRegistered && !isFinishing() && !isDestroyed() && !HeatState.current.running) {
                             syncFromState();
                         }
                     }
@@ -242,62 +248,14 @@ public class MainActivity extends Activity implements HeatState.Listener {
             }
         });
 
-        View.OnClickListener networkClick = new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                swNetwork.setChecked(!swNetwork.isChecked());
-            }
-        };
-        View.OnClickListener cpuClick = new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                swCpu.setChecked(!swCpu.isChecked());
-            }
-        };
-        View.OnClickListener gpuClick = new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                swGpu.setChecked(!swGpu.isChecked());
-            }
-        };
-        View.OnClickListener rootClick = new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                swRoot.setChecked(!swRoot.isChecked());
-            }
-        };
-        View.OnClickListener vibrateClick = new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                swVibrate.setChecked(!swVibrate.isChecked());
-            }
-        };
-        View.OnClickListener brightClick = new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                swBright.setChecked(!swBright.isChecked());
-            }
-        };
-        View.OnClickListener speakerClick = new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                swSpeaker.setChecked(!swSpeaker.isChecked());
-            }
-        };
-        View.OnClickListener torchClick = new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                swTorch.setChecked(!swTorch.isChecked());
-            }
-        };
-        findViewById(R.id.rowNetwork).setOnClickListener(networkClick);
-        findViewById(R.id.rowCpu).setOnClickListener(cpuClick);
-        findViewById(R.id.rowGpu).setOnClickListener(gpuClick);
-        findViewById(R.id.rowRoot).setOnClickListener(rootClick);
-        findViewById(R.id.rowVibrate).setOnClickListener(vibrateClick);
-        findViewById(R.id.rowBright).setOnClickListener(brightClick);
-        findViewById(R.id.rowSpeaker).setOnClickListener(speakerClick);
-        findViewById(R.id.rowTorch).setOnClickListener(torchClick);
+        bindSwitchRow(R.id.rowNetwork, swNetwork, "网络负载，无流量上限");
+        bindSwitchRow(R.id.rowCpu, swCpu, "CPU 负载");
+        bindSwitchRow(R.id.rowGpu, swGpu, "GPU 负载");
+        bindSwitchRow(R.id.rowRoot, swRoot, "Root 性能模式");
+        bindSwitchRow(R.id.rowVibrate, swVibrate, "振动负载");
+        bindSwitchRow(R.id.rowBright, swBright, "强光屏幕");
+        bindSwitchRow(R.id.rowSpeaker, swSpeaker, "扬声器负载，最大音量");
+        bindSwitchRow(R.id.rowTorch, swTorch, "闪光灯负载");
 
         android.widget.CompoundButton.OnCheckedChangeListener switchListener =
                 new android.widget.CompoundButton.OnCheckedChangeListener() {
@@ -401,7 +359,7 @@ public class MainActivity extends Activity implements HeatState.Listener {
             @Override
             public void onClick(View v) {
                 if (HeatState.current.running) {
-                    stopService(new Intent(MainActivity.this, HeatService.class));
+                    stopHeat();
                 } else {
                     overlayDismissed = false;
                     startHeat();
@@ -416,10 +374,21 @@ public class MainActivity extends Activity implements HeatState.Listener {
                 updateUi(HeatState.current);
             }
         });
-        btnOverlayStop.setOnClickListener(new View.OnClickListener() {
+        View.OnClickListener stopClick = new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                stopService(new Intent(MainActivity.this, HeatService.class));
+                stopHeat();
+            }
+        };
+        btnOverlayStop.setOnClickListener(stopClick);
+        tvStatus.setOnClickListener(stopClick);
+    }
+
+    private void bindSwitchRow(int row, final Switch toggle, String label) {
+        toggle.setContentDescription(label);
+        findViewById(row).setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (toggle.isEnabled()) toggle.toggle();
             }
         });
     }
@@ -441,12 +410,15 @@ public class MainActivity extends Activity implements HeatState.Listener {
     }
 
     private void updateModeCards() {
+        swGpu.setEnabled(selectedMode != HeatConfig.MODE_GENTLE);
+        findViewById(R.id.rowGpu).setAlpha(swGpu.isEnabled() ? 1f : 0.55f);
         styleModeCard(modeGentle, modeGentleTitle, modeGentleTag, selectedMode == HeatConfig.MODE_GENTLE);
         styleModeCard(modeFast, modeFastTitle, modeFastTag, selectedMode == HeatConfig.MODE_FAST);
         styleModeCard(modeExtreme, modeExtremeTitle, modeExtremeTag, selectedMode == HeatConfig.MODE_EXTREME);
     }
 
     private void styleModeCard(LinearLayout card, TextView title, TextView tag, boolean selected) {
+        card.setSelected(selected);
         card.setBackgroundResource(selected ? R.drawable.bg_mode_selected : R.drawable.bg_mode);
         title.setTextColor(getColor(selected ? R.color.accent_light : R.color.text));
         tag.setTextColor(getColor(selected ? R.color.accent : R.color.muted2));
@@ -461,6 +433,7 @@ public class MainActivity extends Activity implements HeatState.Listener {
     }
 
     private void styleChip(TextView chip, boolean selected) {
+        chip.setSelected(selected);
         chip.setBackgroundResource(selected ? R.drawable.bg_chip_selected : R.drawable.bg_chip);
         chip.setTextColor(getColor(selected ? R.color.accent_light : R.color.muted));
         chip.setTypeface(Typeface.create("sans-serif", selected ? Typeface.BOLD : Typeface.NORMAL));
@@ -555,23 +528,39 @@ public class MainActivity extends Activity implements HeatState.Listener {
         if (cfg.maxBrightness && (old == null || !old.maxBrightness)) {
             overlayDismissed = false;
         }
-        if (running) {
+        if (running && !HeatState.current.stopping) {
             Intent intent = new Intent(this, HeatService.class);
             intent.setAction(HeatService.ACTION_UPDATE);
             putConfig(intent, cfg);
             try {
                 startService(intent);
-            } catch (Throwable ignored) {
+            } catch (RuntimeException failure) {
+                Toast.makeText(this, "配置更新失败，请重试", Toast.LENGTH_SHORT).show();
+                syncFromState();
+                return;
             }
         }
-        applyWindowForState(running, cfg);
+        applyWindowForState(running && !HeatState.current.starting && !HeatState.current.stopping, cfg);
         if (!running) {
             updateUi(HeatState.current);
         }
     }
 
+    private void stopHeat() {
+        if (!HeatState.current.running || HeatState.current.stopping) return;
+        try {
+            startService(new Intent(this, HeatService.class).setAction(HeatService.ACTION_STOP));
+        } catch (RuntimeException e) {
+            stopService(new Intent(this, HeatService.class));
+        }
+    }
+
     private void startHeat() {
         final HeatConfig cfg = currentConfigFromUi();
+        if (!cfg.hasLoad()) {
+            Toast.makeText(this, "请至少启用一个负载模块", Toast.LENGTH_SHORT).show();
+            return;
+        }
         savePrefs(cfg);
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -614,9 +603,8 @@ public class MainActivity extends Activity implements HeatState.Listener {
             applyConfigToUi(s.config);
             suppressUpdates = false;
         }
-        if (!s.running) {
-            refreshPreviewAsync();
-        }
+        gauge.removeCallbacks(previewTick);
+        if (!s.running) previewTick.run();
         lastRunning = s.running;
         updateUi(s);
     }
@@ -630,7 +618,7 @@ public class MainActivity extends Activity implements HeatState.Listener {
             public void run() {
                 final ThermalMonitor.Reading reading;
                 try {
-                    reading = monitor.read();
+                    reading = monitor.readSummary();
                 } catch (Throwable t) {
                     runOnUiThread(new Runnable() {
                         @Override
@@ -644,7 +632,7 @@ public class MainActivity extends Activity implements HeatState.Listener {
                     @Override
                     public void run() {
                         previewPending = false;
-                        if (isFinishing() || isDestroyed()) return;
+                        if (!listenerRegistered || isFinishing() || isDestroyed()) return;
                         HeatState.Snapshot current = HeatState.current;
                         if (current.running) return;
                         current.batteryTemp = reading.batteryTemp;
@@ -663,11 +651,15 @@ public class MainActivity extends Activity implements HeatState.Listener {
         boolean running = s.running;
         HeatConfig cfg = (running && s.config != null) ? s.config : currentConfigFromUi();
 
-        tvStatus.setText(running ? "升温中" : "待机");
+        boolean active = running && !s.starting && !s.stopping;
+        tvStatus.setText(s.stopping ? "停止中…" : s.starting ? "取消启动" : active ? "停止升温" : "待机");
+        tvStatus.setClickable(running && !s.stopping);
+        tvStatus.setFocusable(running && !s.stopping);
         tvStatus.setBackgroundResource(running ? R.drawable.bg_status_running : R.drawable.bg_chip);
         tvStatus.setTextColor(getColor(running ? R.color.accent_light : R.color.muted));
 
-        gauge.setData(s.batteryTemp, running);
+        boolean showOverlay = active && cfg.maxBrightness && !overlayDismissed;
+        gauge.setData(s.batteryTemp, active && !showOverlay);
 
         if (s.cpuTemp > 0f) {
             tvCpuTemp.setText(String.format(Locale.US, "%.1f°C", s.cpuTemp));
@@ -697,10 +689,10 @@ public class MainActivity extends Activity implements HeatState.Listener {
         }
 
         tvElapsed.setText(formatElapsed(s.elapsedMs));
-        tvModules.setText(buildModuleSummary(cfg, s, running));
+        tvModules.setText(s.starting ? "正在检查温度和负载…" : s.stopping ? "正在释放资源…"
+                : buildModuleSummary(cfg, s, active));
         updateRootStatus(s, running, cfg);
 
-        boolean showOverlay = running && cfg.maxBrightness && !overlayDismissed;
         heatOverlay.setVisibility(showOverlay ? View.VISIBLE : View.GONE);
         if (showOverlay) {
             tvOverlayTemp.setText(formatTemp(s.batteryTemp) + "°C");
@@ -715,8 +707,9 @@ public class MainActivity extends Activity implements HeatState.Listener {
             tvOverlayStatus.setText(overlayStatus.toString());
         }
 
+        btnStart.setEnabled(!s.stopping);
         if (running) {
-            btnStart.setText("停止升温");
+            btnStart.setText(s.stopping ? "正在停止…" : s.starting ? "取消启动" : "停止升温");
             btnStart.setBackgroundResource(R.drawable.bg_btn_stop);
             btnStart.setTextColor(0xFFFFA28F);
         } else {
@@ -725,7 +718,10 @@ public class MainActivity extends Activity implements HeatState.Listener {
             btnStart.setTextColor(0xFFFFFFFF);
         }
 
-        if (running) {
+        if (active && cfg.tempLimit > 0f && !Float.isFinite(s.batteryTemp)) {
+            tvBanner.setText("电池温度暂不可用，连续 3 次读取失败将自动停止");
+            tvBanner.setVisibility(View.VISIBLE);
+        } else if (running) {
             tvBanner.setVisibility(View.GONE);
         } else if (HeatState.lastStopReason != null && HeatState.lastStopReason.length() > 0
                 && !"已手动停止".equals(HeatState.lastStopReason)) {
@@ -735,7 +731,7 @@ public class MainActivity extends Activity implements HeatState.Listener {
             tvBanner.setVisibility(View.GONE);
         }
 
-        applyWindowForState(running, cfg);
+        applyWindowForState(active, cfg);
     }
 
     private void updateRootStatus(HeatState.Snapshot s, boolean running, HeatConfig cfg) {
@@ -889,13 +885,16 @@ public class MainActivity extends Activity implements HeatState.Listener {
     }
 
     private void handleState(HeatState.Snapshot s) {
+        if (!listenerRegistered || s != HeatState.current) return;
         boolean running = s.running;
         if (running) {
             if (!lastRunning) {
+                gauge.removeCallbacks(previewTick);
                 history.clear();
+                spark.setSamples(history);
                 overlayDismissed = false;
             }
-            if (s.batteryTemp > 0f) {
+            if (!s.starting && !s.stopping && s.batteryTemp > 0f) {
                 history.add(s.batteryTemp);
                 while (history.size() > MAX_HISTORY) {
                     history.remove(0);
@@ -907,6 +906,7 @@ public class MainActivity extends Activity implements HeatState.Listener {
                 && !"已手动停止".equals(HeatState.lastStopReason)) {
             Toast.makeText(this, "已停止：" + HeatState.lastStopReason, Toast.LENGTH_SHORT).show();
         }
+        if (!running && lastRunning) previewTick.run();
         lastRunning = running;
         updateUi(s);
     }
@@ -933,17 +933,12 @@ public class MainActivity extends Activity implements HeatState.Listener {
 
     @Override
     protected void onStop() {
+        gauge.removeCallbacks(previewTick);
         if (listenerRegistered) {
             HeatState.removeListener(this);
             listenerRegistered = false;
         }
         super.onStop();
-    }
-
-    @Override
-    protected void onResume() {
-        super.onResume();
-        syncFromState();
     }
 
     @Override

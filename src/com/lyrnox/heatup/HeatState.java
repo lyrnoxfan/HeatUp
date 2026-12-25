@@ -11,6 +11,8 @@ public final class HeatState {
 
     public static final class Snapshot {
         public boolean running;
+        public boolean starting;
+        public boolean stopping;
         public boolean gpuRequested;
         public boolean gpuActive;
         public String gpuError = "";
@@ -61,46 +63,66 @@ public final class HeatState {
         }
     }
 
+    public static void setStarting(HeatConfig config) {
+        lastStopReason = "";
+        publishStarting(new Snapshot(), config);
+    }
+
+    static void setReconfiguring(HeatConfig config) {
+        publishStarting(summary(), config);
+    }
+
+    private static void publishStarting(Snapshot snapshot, HeatConfig config) {
+        snapshot.running = true;
+        snapshot.starting = true;
+        snapshot.config = config;
+        snapshot.rootRequested = config.rootBoost;
+        snapshot.rootError = "";
+        snapshot.rootMessage = "";
+        update(snapshot);
+    }
+
+    public static void setStopping() {
+        Snapshot snapshot = summary();
+        snapshot.running = true;
+        snapshot.stopping = true;
+        update(snapshot);
+    }
+
     public static void setStopped(String reason) {
+        setStopped(reason, current.networkBytes);
+    }
+
+    static void setStopped(String reason, long totalBytes) {
+        lastStopReason = reason == null ? "" : reason;
+        Snapshot snapshot = summary();
+        snapshot.networkBytes = totalBytes;
+        update(snapshot);
+    }
+
+    private static Snapshot summary() {
         Snapshot old = current;
         Snapshot snapshot = new Snapshot();
-        snapshot.running = false;
-        snapshot.gpuRequested = false;
-        snapshot.gpuActive = false;
-        snapshot.speakerRequested = false;
-        snapshot.speakerActive = false;
-        snapshot.torchRequested = false;
-        snapshot.torchActive = false;
-        snapshot.vibrateRequested = false;
-        snapshot.vibrateActive = false;
         snapshot.batteryTemp = old.batteryTemp;
         snapshot.cpuTemp = old.cpuTemp;
+        snapshot.gpuTemp = old.gpuTemp;
         snapshot.thermalStatus = old.thermalStatus;
         snapshot.thermalLabel = old.thermalLabel;
         snapshot.elapsedMs = old.elapsedMs;
         snapshot.config = old.config;
         snapshot.networkBytes = old.networkBytes;
         snapshot.networkMaxBytes = old.networkMaxBytes;
-        snapshot.networkSpeedBps = 0L;
         snapshot.networkLimitReached = old.networkLimitReached;
-        snapshot.cpuThreads = 0;
         snapshot.cpuDutyPercent = old.cpuDutyPercent;
-        snapshot.gpuFps = 0.0;
         snapshot.gpuFrames = old.gpuFrames;
-        snapshot.rootRequested = false;
-        snapshot.rootActive = false;
         snapshot.rootError = old.rootError;
         snapshot.rootMessage = old.rootMessage;
-        snapshot.modules = new ArrayList<ModuleInfo>();
         snapshot.updatedAt = System.currentTimeMillis();
-        lastStopReason = reason == null ? "" : reason;
-        update(snapshot);
+        return snapshot;
     }
 
     public static void addListener(Listener listener) {
-        if (listener != null && !LISTENERS.contains(listener)) {
-            LISTENERS.add(listener);
-        }
+        if (listener != null) LISTENERS.addIfAbsent(listener);
     }
 
     public static void removeListener(Listener listener) {

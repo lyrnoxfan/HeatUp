@@ -23,6 +23,8 @@ public final class StressEngine {
 
     private volatile HeatConfig config;
     private volatile LoadSettings appliedSettings;
+    // The engine belongs to one run; the network module resets its budget on every start.
+    private long previousNetworkBytes;
 
     public StressEngine(Context context) {
         this.context = context.getApplicationContext();
@@ -77,6 +79,7 @@ public final class StressEngine {
             if (cfg.network) {
                 if (needsRestart(network, netParamsChanged)) {
                     safeStop(network);
+                    previousNetworkBytes = getNetworkBytes();
                     network.configure(next);
                     safeStart(network);
                 }
@@ -208,7 +211,8 @@ public final class StressEngine {
     }
 
     public long getNetworkBytes() {
-        return network.getBytes();
+        long bytes = network.getBytes();
+        return bytes > Long.MAX_VALUE - previousNetworkBytes ? Long.MAX_VALUE : previousNetworkBytes + bytes;
     }
 
     public long getNetworkMaxBytes() {

@@ -9,7 +9,7 @@ public final class BenchmarkStats {
     private BenchmarkStats() {
     }
 
-    private static List<Double> clean(List<Double> values) {
+    static List<Double> clean(List<Double> values) {
         List<Double> out = new ArrayList<Double>();
         if (values == null) return out;
         for (Double v : values) {
@@ -24,7 +24,9 @@ public final class BenchmarkStats {
         Collections.sort(clean);
         int n = clean.size();
         if ((n & 1) == 1) return clean.get(n / 2);
-        return (clean.get(n / 2 - 1) + clean.get(n / 2)) / 2.0;
+        double a = clean.get(n / 2 - 1), b = clean.get(n / 2);
+        double sum = a + b;
+        return Double.isInfinite(sum) ? a / 2.0 + b / 2.0 : sum / 2.0;
     }
 
     public static double min(List<Double> values) {
@@ -45,10 +47,14 @@ public final class BenchmarkStats {
 
     /** (max - min) / median * 100; 0 for fewer than 2 samples or non-positive median. */
     public static double variationPercent(List<Double> values) {
-        double median = median(values);
-        if (Double.isNaN(median) || median <= 0.0) return 0.0;
         List<Double> clean = clean(values);
         if (clean.size() < 2) return 0.0;
-        return (max(clean) - min(clean)) / median * 100.0;
+        return variationPercent(Collections.min(clean), median(clean), Collections.max(clean));
+    }
+
+    static double variationPercent(double min, double median, double max) {
+        if (!(median > 0.0)) return 0.0;
+        double range = max - min;
+        return (Double.isInfinite(range) ? max / median - min / median : range / median) * 100.0;
     }
 }

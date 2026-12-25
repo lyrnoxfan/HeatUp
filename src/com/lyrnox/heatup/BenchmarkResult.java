@@ -1,6 +1,7 @@
 package com.lyrnox.heatup;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -46,16 +47,17 @@ public final class BenchmarkResult {
     public final Map<String, String> params = new LinkedHashMap<String, String>();
 
     public void applyStats(List<Double> values) {
+        List<Double> samples = BenchmarkStats.clean(values);
         roundValues.clear();
-        if (values != null) {
-            for (Double v : values) {
-                if (v != null && !Double.isNaN(v) && !Double.isInfinite(v)) roundValues.add(v);
-            }
+        if (samples.isEmpty()) {
+            median = min = max = variationPercent = Double.NaN;
+            return;
         }
+        roundValues.addAll(samples);
         median = BenchmarkStats.median(roundValues);
-        min = BenchmarkStats.min(roundValues);
-        max = BenchmarkStats.max(roundValues);
-        variationPercent = BenchmarkStats.variationPercent(roundValues);
+        min = Collections.min(roundValues);
+        max = Collections.max(roundValues);
+        variationPercent = BenchmarkStats.variationPercent(min, median, max);
     }
 
     public String toText() {

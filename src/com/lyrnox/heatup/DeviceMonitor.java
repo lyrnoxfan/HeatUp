@@ -140,11 +140,7 @@ public final class DeviceMonitor {
     private final File cpuStatFile = new File("/proc/stat");
     private final File batteryDir = new File("/sys/class/power_supply/battery");
 
-    private Map<Integer, long[]> prevCpuStat = new HashMap<Integer, long[]>();
-    private long[] prevAggregateStat;
-    private long lastSampleNs;
-    private float prevPowerW = Float.NaN;
-    private long prevPowerNs;
+    private final MonitorHistory history = new MonitorHistory();
     private boolean wasThrottled;
     private String lastProcStatError = "";
     private boolean lastProcStatFromRoot;
@@ -178,20 +174,23 @@ public final class DeviceMonitor {
         return inspector;
     }
 
+    synchronized void breakContinuity() {
+        history.breakContinuity();
+    }
+
     public synchronized Snapshot sample() {
         long nowNs = System.nanoTime();
         Snapshot snapshot = new Snapshot();
         snapshot.timestampMs = System.currentTimeMillis();
-        snapshot.sampleIntervalMs = lastSampleNs == 0L ? 0L : (nowNs - lastSampleNs) / 1_000_000L;
-        lastSampleNs = nowNs;
+        snapshot.sampleIntervalMs = history.intervalMs(nowNs);
         Map<String, String> rootData = rootReader.readFiles(rootPaths, 3000);
         snapshot.rootAssistAvailable = rootReader.isAvailable();
         snapshot.rootFilesRead = rootData.size();
         snapshot.thermal = thermalMonitor.read();
-        sampleCpu(snapshot, rootData);
+        boolean cpuCapped = sampleCpu(snapshot, rootData);
         sampleGpu(snapshot, rootData);
         sampleBattery(snapshot, nowNs, rootData);
-        sampleSystem(snapshot, nowNs, rootData);
+        sampleSystem(snapshot, cpuCapped, rootData);
         return snapshot;
     }
 
@@ -236,18 +235,18 @@ public final class DeviceMonitor {
         }
     }
 
-    private void sampleCpu(Snapshot snapshot, Map<String, String> rootData) {
+    private boolean sampleCpu(Snapshot snapshot, Map<String, String> rootData) {
         Map<Integer, long[]> current = readProcStat(rootData);
+        Map<Integer, long[]> prevCpuStat = history.replaceCpu(current);
         String rootSuffix = lastProcStatFromRoot ? " (root)" : "";
         long[] aggregate = current.get(Integer.valueOf(-1));
+        long[] prevAggregateStat = prevCpuStat.get(Integer.valueOf(-1));
         if (aggregate != null && prevAggregateStat != null) {
-            long dt = aggregate[0] - prevAggregateStat[0];
-            long di = aggregate[1] - prevAggregateStat[1];
-            if (dt > 0L) {
-                snapshot.cpu.avgUtilPercent = clampPercent((dt - di) * 100f / dt);
+            snapshot.cpu.avgUtilPercent = MonitorHistory.utilization(aggregate, prevAggregateStat);
+            if (!Float.isNaN(snapshot.cpu.avgUtilPercent)) {
                 snapshot.cpu.sourceUtil = "/proc/stat delta" + rootSuffix;
             } else {
-                snapshot.cpu.sourceUtil = "N/A (/proc/stat 计数未变化)";
+                snapshot.cpu.sourceUtil = "N/A (/proc/stat 计数差值无效)";
             }
         } else if (aggregate == null) {
             snapshot.cpu.sourceUtil = "N/A (" + (lastProcStatError.length() > 0
@@ -255,7 +254,6 @@ public final class DeviceMonitor {
         } else {
             snapshot.cpu.sourceUtil = "N/A (首次采样，等待下一次差值)";
         }
-        prevAggregateStat = aggregate;
 
         int cores = inspector.cores;
         for (int i = 0; i < cores; i++) {
@@ -295,13 +293,11 @@ public final class DeviceMonitor {
             long[] stat = current.get(Integer.valueOf(i));
             long[] prev = prevCpuStat.get(Integer.valueOf(i));
             if (stat != null && prev != null) {
-                long dt = stat[0] - prev[0];
-                long di = stat[1] - prev[1];
-                if (dt > 0L) {
-                    core.utilPercent = clampPercent((dt - di) * 100f / dt);
+                core.utilPercent = MonitorHistory.utilization(stat, prev);
+                if (!Float.isNaN(core.utilPercent)) {
                     core.sourceUtil = "/proc/stat cpu" + i + " delta" + rootSuffix;
                 } else {
-                    core.utilError = "/proc/stat cpu" + i + " 计数未变化";
+                    core.utilError = "/proc/stat cpu" + i + " 计数差值无效";
                     core.sourceUtil = "N/A (" + core.utilError + ")";
                 }
             } else if (stat == null) {
@@ -314,8 +310,7 @@ public final class DeviceMonitor {
             }
             snapshot.cpu.cores.add(core);
         }
-        prevCpuStat = current;
-
+        boolean cpuCapped = false;
         for (DeviceInspector.CpuPolicy policy : inspector.cpuPolicies) {
             ClusterMetric cluster = new ClusterMetric();
             cluster.name = policy.name;
@@ -343,10 +338,12 @@ public final class DeviceMonitor {
             DeviceInspector.LongResult maxResult =
                     DeviceInspector.readLongResult(new File(dir, "scaling_max_freq"));
             cluster.maxFreqKHz = maxResult.value;
+            if (cluster.maxFreqKHz > 0L && cluster.maxFreqKHz < policy.maxFreqKHz) cpuCapped = true;
             if (cluster.maxFreqKHz <= 0L) cluster.maxFreqKHz = policy.maxFreqKHz;
             cluster.source = "sysfs:" + policy.dirPath;
             snapshot.cpu.clusters.add(cluster);
         }
+        return cpuCapped;
     }
 
     private void sampleGpu(Snapshot snapshot, Map<String, String> rootData) {
@@ -622,31 +619,13 @@ public final class DeviceMonitor {
                     + (Float.isNaN(b.currentA) ? (Float.isNaN(b.voltageV) ? "和电流" : "电流") : "");
             b.sourcePower = "N/A (" + b.powerError + ")";
         }
-        b.energyWh = energyWhAccumulate(b.powerW, nowNs);
+        b.energyWh = history.accumulate(b.powerW, nowNs);
         b.sourceEnergy = Double.isNaN(b.energyWh)
                 ? "N/A（无有效功率样本）"
                 : "功率对时间积分（带符号，正=流入电池）";
     }
 
-    private double energyWhAccumulate(float powerW, long nowNs) {
-        if (Float.isNaN(powerW)) {
-            prevPowerW = Float.NaN;
-            prevPowerNs = 0L;
-            return energyWh;
-        }
-        if (Double.isNaN(energyWh)) energyWh = 0.0;
-        if (prevPowerNs > 0L && !Float.isNaN(prevPowerW) && nowNs > prevPowerNs) {
-            double hours = (nowNs - prevPowerNs) / 3_600_000_000_000.0;
-            energyWh += ((prevPowerW + powerW) * 0.5) * hours;
-        }
-        prevPowerW = powerW;
-        prevPowerNs = nowNs;
-        return energyWh;
-    }
-
-    private double energyWh = Double.NaN;
-
-    private void sampleSystem(Snapshot snapshot, long nowNs, Map<String, String> rootData) {
+    private void sampleSystem(Snapshot snapshot, boolean cpuCapped, Map<String, String> rootData) {
         SystemMetric sys = snapshot.system;
         ThermalMonitor.Reading thermal = snapshot.thermal;
         if (thermal != null) {
@@ -716,13 +695,6 @@ public final class DeviceMonitor {
             sys.sourceLoad = "N/A (" + sys.loadError + ")";
         }
         boolean thermalThrottled = thermal != null && thermal.thermalStatus >= 2;
-        boolean cpuCapped = false;
-        for (DeviceInspector.CpuPolicy policy : inspector.cpuPolicies) {
-            long currentMax = DeviceInspector.readLong(new File(policy.dirPath, "scaling_max_freq"));
-            if (currentMax > 0L && policy.maxFreqKHz > 0L && currentMax < policy.maxFreqKHz) {
-                cpuCapped = true;
-            }
-        }
         boolean throttled = thermalThrottled || cpuCapped;
         if (throttled && !wasThrottled) {
             sys.throttleEvents = lastThrottleEvents + 1;
@@ -745,16 +717,7 @@ public final class DeviceMonitor {
             reader = new BufferedReader(new FileReader("/proc/meminfo"));
             String line;
             while ((line = reader.readLine()) != null) {
-                String[] parts = line.split("\\s+");
-                if (parts.length < 2) continue;
-                long kb;
-                try {
-                    kb = Long.parseLong(parts[1]);
-                } catch (Throwable ignored) {
-                    continue;
-                }
-                String key = parts[0];
-                applyMemInfoValue(sys, key, kb);
+                if (parseMemInfoLine(line, sys)) break;
             }
         } catch (Throwable t) {
             String msg = t.getMessage();
@@ -775,17 +738,19 @@ public final class DeviceMonitor {
         }
     }
 
-    private static void parseMemInfoLine(String line, SystemMetric sys) {
-        if (line == null) return;
+    private static boolean parseMemInfoLine(String line, SystemMetric sys) {
+        if (!line.startsWith("MemTotal:") && !line.startsWith("MemAvailable:")
+                && !line.startsWith("SwapTotal:") && !line.startsWith("SwapFree:")) return false;
         String[] parts = line.trim().split("\\s+");
-        if (parts.length < 2) return;
+        if (parts.length < 2) return false;
         long kb;
         try {
             kb = Long.parseLong(parts[1]);
         } catch (Throwable ignored) {
-            return;
+            return false;
         }
         applyMemInfoValue(sys, parts[0], kb);
+        return sys.memTotalKb > 0 && sys.memAvailableKb >= 0 && sys.swapTotalKb >= 0 && sys.swapFreeKb >= 0;
     }
 
     private static void applyMemInfoValue(SystemMetric sys, String key, long kb) {
@@ -867,8 +832,9 @@ public final class DeviceMonitor {
             try {
                 value = Long.parseLong(parts[i]);
             } catch (Throwable ignored) {
-                value = 0L;
+                return;
             }
+            if (value < 0L) return;
             total += value;
             if (i == 4 || i == 5) idle += value;
         }
@@ -880,11 +846,6 @@ public final class DeviceMonitor {
         if (!online.exists()) return true;
         long value = DeviceInspector.readLong(online);
         return value != 0L;
-    }
-
-    private static float clampPercent(float value) {
-        if (Float.isNaN(value)) return Float.NaN;
-        return Math.max(0f, Math.min(100f, value));
     }
 
     private static String statusLabel(int status) {

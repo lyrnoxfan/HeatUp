@@ -38,7 +38,13 @@ public final class HeatConfig {
         this.intensityPercent = Math.max(10, Math.min(100, intensityPercent));
         this.rootBoost = rootBoost;
         this.durationMin = Math.max(0, durationMin);
-        this.tempLimit = tempLimit <= 0f ? 0f : Math.max(35f, Math.min(60f, tempLimit));
+        this.tempLimit = !Float.isFinite(tempLimit) ? 45f
+                : tempLimit <= 0f ? 0f : Math.max(35f, Math.min(60f, tempLimit));
+    }
+
+    public boolean hasLoad() {
+        return cpuEnabled || (gpuEnabled && mode != MODE_GENTLE) || network
+                || vibrate || maxBrightness || speaker || torch;
     }
 
     public static int clampMode(int mode) {

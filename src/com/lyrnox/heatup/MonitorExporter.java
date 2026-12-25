@@ -1,5 +1,10 @@
 package com.lyrnox.heatup;
 
+import static com.lyrnox.heatup.ExportValues.*;
+
+import java.io.IOException;
+import java.io.StringWriter;
+import java.io.Writer;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.List;
@@ -7,12 +12,23 @@ import java.util.Locale;
 
 /** Serializes monitor history to self-describing JSON or CSV. */
 public final class MonitorExporter {
-    private static final String APP_VERSION = "2.1.2";
+    private static final String APP_VERSION = AppVersion.NAME;
 
     private MonitorExporter() {
     }
 
     public static String toJson(List<DeviceMonitor.Snapshot> history, DeviceInspector inspector) {
+        StringWriter out = new StringWriter();
+        try {
+            writeJson(history, inspector, out);
+        } catch (IOException impossible) {
+            throw new AssertionError(impossible);
+        }
+        return out.toString();
+    }
+
+    static void writeJson(List<DeviceMonitor.Snapshot> history, DeviceInspector inspector, Writer out)
+            throws IOException {
         SimpleDateFormat iso = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US);
         StringBuilder sb = new StringBuilder(16384);
         sb.append("{\n");
@@ -34,7 +50,9 @@ public final class MonitorExporter {
         sb.append("\"memory\": \"kB\", \"utilization\": \"%\"},\n");
         sb.append("  \"sampleCount\": ").append(history.size()).append(",\n");
         sb.append("  \"samples\": [\n");
+        out.append(sb);
         for (int si = 0; si < history.size(); si++) {
+            sb.setLength(0);
             DeviceMonitor.Snapshot s = history.get(si);
             if (si > 0) sb.append(",\n");
             sb.append("    {\n");
@@ -185,12 +203,23 @@ public final class MonitorExporter {
                 sb.append("]");
             }
             sb.append("}\n      }");
+            out.append(sb);
         }
-        sb.append("\n  ]\n}\n");
-        return sb.toString();
+        out.write("\n  ]\n}\n");
     }
 
     public static String toCsv(List<DeviceMonitor.Snapshot> history, DeviceInspector inspector) {
+        StringWriter out = new StringWriter();
+        try {
+            writeCsv(history, inspector, out);
+        } catch (IOException impossible) {
+            throw new AssertionError(impossible);
+        }
+        return out.toString();
+    }
+
+    static void writeCsv(List<DeviceMonitor.Snapshot> history, DeviceInspector inspector, Writer out)
+            throws IOException {
         SimpleDateFormat iso = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US);
         int maxCores = inspector.cores;
         for (DeviceMonitor.Snapshot s : history) {
@@ -208,8 +237,9 @@ public final class MonitorExporter {
             header.append(",cpu").append(i).append("_freq_khz,cpu").append(i).append("_util_pct");
         }
         StringBuilder sb = new StringBuilder(8192);
-        sb.append(header).append("\r\n");
+        out.append(header).append("\r\n");
         for (DeviceMonitor.Snapshot s : history) {
+            sb.setLength(0);
             DeviceMonitor.CpuMetric cpu = s.cpu;
             DeviceMonitor.GpuMetric gpu = s.gpu;
             DeviceMonitor.BatteryMetric b = s.battery;
@@ -264,60 +294,19 @@ public final class MonitorExporter {
                 }
             }
             sb.append("\r\n");
+            out.append(sb);
         }
-        return sb.toString();
     }
 
-    private static String numOrEmpty(float v) {
-        return (Float.isNaN(v) || Float.isInfinite(v)) ? "" : String.format(Locale.US, "%.6g", v);
-    }
-
-    private static String numOrEmpty(double v) {
-        return (Double.isNaN(v) || Double.isInfinite(v)) ? "" : String.format(Locale.US, "%.6g", v);
+    private static String numOrEmpty(Number value) {
+        return numCsv(value);
     }
 
     private static String numOrEmpty(long v) {
         return v < 0L ? "" : String.valueOf(v);
     }
 
-    private static String num(float v) {
-        return (Float.isNaN(v) || Float.isInfinite(v)) ? "null" : String.format(Locale.US, "%.6g", v);
-    }
-
-    private static String num(double v) {
-        return (Double.isNaN(v) || Double.isInfinite(v)) ? "null" : String.format(Locale.US, "%.6g", v);
-    }
-
     private static String numLong(long v) {
         return v < 0L ? "null" : String.valueOf(v);
-    }
-
-    private static String str(String s) {
-        if (s == null) return "\"\"";
-        StringBuilder sb = new StringBuilder(s.length() + 2);
-        sb.append('"');
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            switch (c) {
-                case '"': sb.append("\\\""); break;
-                case '\\': sb.append("\\\\"); break;
-                case '\n': sb.append("\\n"); break;
-                case '\r': sb.append("\\r"); break;
-                case '\t': sb.append("\\t"); break;
-                default:
-                    if (c < 0x20) sb.append(String.format(Locale.US, "\\u%04x", (int) c));
-                    else sb.append(c);
-            }
-        }
-        sb.append('"');
-        return sb.toString();
-    }
-
-    private static String csv(String s) {
-        if (s == null) return "";
-        if (s.indexOf(',') >= 0 || s.indexOf('"') >= 0 || s.indexOf('\n') >= 0 || s.indexOf('\r') >= 0) {
-            return "\"" + s.replace("\"", "\"\"") + "\"";
-        }
-        return s;
     }
 }

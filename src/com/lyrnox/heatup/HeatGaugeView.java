@@ -24,6 +24,7 @@ public class HeatGaugeView extends View {
     private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pulsePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF arcRect = new RectF();
+    private final float[] ticks = new float[21 * 4];
 
     private float temp = -1f;
     private boolean running;
@@ -71,21 +72,19 @@ public class HeatGaugeView extends View {
     }
 
     public void setData(float temperature, boolean isRunning) {
+        if (Float.compare(temp, temperature) == 0 && running == isRunning && getContentDescription() != null) return;
         this.temp = temperature;
         this.running = isRunning;
         this.valueText = temperature > 0f
                 ? String.format(Locale.US, "%.1f", temperature)
                 : "--";
+        setContentDescription(temperature > 0f ? "电池温度 " + valueText + " 摄氏度" : "电池温度暂无读数");
         invalidate();
     }
 
     @Override
-    protected void onDraw(Canvas canvas) {
-        super.onDraw(canvas);
-        int width = getWidth();
-        int height = getHeight();
-        if (width <= 0 || height <= 0) return;
-
+    protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+        super.onSizeChanged(width, height, oldWidth, oldHeight);
         float cx = width / 2f;
         float cy = height * 0.47f;
         float radius = Math.min(width * 0.37f, height * 0.40f);
@@ -98,13 +97,21 @@ public class HeatGaugeView extends View {
             double rad = Math.toRadians(angle);
             float inner = radius + stroke * 0.5f + dp(5f);
             float outer = inner + ((i % 5 == 0) ? dp(6f) : dp(3.5f));
-            canvas.drawLine(
-                    cx + (float) Math.cos(rad) * inner,
-                    cy + (float) Math.sin(rad) * inner,
-                    cx + (float) Math.cos(rad) * outer,
-                    cy + (float) Math.sin(rad) * outer,
-                    tickPaint);
+            float cos = (float) Math.cos(rad), sin = (float) Math.sin(rad);
+            ticks[i * 4] = cx + cos * inner;
+            ticks[i * 4 + 1] = cy + sin * inner;
+            ticks[i * 4 + 2] = cx + cos * outer;
+            ticks[i * 4 + 3] = cy + sin * outer;
         }
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+        super.onDraw(canvas);
+        float cx = arcRect.centerX(), cy = arcRect.centerY();
+        float radius = arcRect.width() * 0.5f;
+        float stroke = dp(12f);
+        canvas.drawLines(ticks, tickPaint);
 
         // Track.
         trackPaint.setStrokeWidth(stroke);
@@ -113,7 +120,7 @@ public class HeatGaugeView extends View {
         float clamped = temp > 0f ? Math.max(20f, Math.min(55f, temp)) : 20f;
         float fraction = (clamped - 20f) / 35f;
         float sweep = SWEEP_ANGLE * fraction;
-        long now = System.currentTimeMillis();
+        long now = android.os.SystemClock.uptimeMillis();
         float pulse = (float) (0.5 + 0.5 * Math.sin(now / 330.0));
 
         if (running) {
@@ -164,8 +171,9 @@ public class HeatGaugeView extends View {
         pulsePaint.setAlpha(running ? (int) (185 + 70 * pulse) : 255);
         canvas.drawText(running ? "● 升温中" : "待机", cx, cy - radius * 0.56f, pulsePaint);
 
-        if (running) {
-            postInvalidateOnAnimation();
+        if (running && isShown() && getWindowVisibility() == VISIBLE
+                && (android.os.Build.VERSION.SDK_INT < 26 || android.animation.ValueAnimator.areAnimatorsEnabled())) {
+            postInvalidateDelayed(50L);
         }
     }
 

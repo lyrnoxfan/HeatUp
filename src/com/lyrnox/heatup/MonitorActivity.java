@@ -1,6 +1,7 @@
 package com.lyrnox.heatup;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Typeface;
 import android.net.Uri;
@@ -15,8 +16,13 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.BufferedWriter;
 import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
@@ -33,13 +39,14 @@ public class MonitorActivity extends Activity {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private ExecutorService executor;
     private ExecutorService exportExecutor;
-    private volatile boolean active;
-    private volatile boolean sampling;
+    private volatile int generation;
     private DeviceMonitor monitor;
     private LinearLayout content;
     private TextView tvUpdated;
     private TextView tvHistory;
-    private final List<DeviceMonitor.Snapshot> history = new ArrayList<DeviceMonitor.Snapshot>();
+    private final ArrayDeque<DeviceMonitor.Snapshot> history = new ArrayDeque<>(MAX_HISTORY);
+    private final SimpleDateFormat sampleTime = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
+    private long samplesRendered;
 
     private static final class Row {
         TextView value;
@@ -75,7 +82,6 @@ public class MonitorActivity extends Activity {
                 finish();
             }
         });
-        monitor = new DeviceMonitor(this);
         executor = Executors.newSingleThreadExecutor();
         exportExecutor = Executors.newSingleThreadExecutor();
         findViewById(R.id.btnMonitorExportJson).setOnClickListener(new View.OnClickListener() {
@@ -210,82 +216,81 @@ public class MonitorActivity extends Activity {
     }
 
     private void setRow(Row row, String value, String source) {
-        row.value.setText(value == null ? "N/A" : value);
-        row.source.setText(source == null ? "来源: N/A" : source);
+        setChanged(row.value, value == null ? "N/A" : value);
+        setChanged(row.source, source == null ? "来源: N/A" : source);
+    }
+
+    private static void setChanged(TextView view, String text) {
+        if (!text.contentEquals(view.getText())) view.setText(text);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        active = true;
-        if (!sampling) {
-            sampling = true;
-            executor.execute(new Runnable() {
-                @Override
-                public void run() {
-                    sampleLoop();
-                }
-            });
-        }
+        requestSample(++generation, true);
     }
 
     @Override
     protected void onPause() {
-        active = false;
+        generation++;
+        mainHandler.removeCallbacksAndMessages(null);
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
-        active = false;
+        generation++;
+        mainHandler.removeCallbacksAndMessages(null);
         if (executor != null) executor.shutdownNow();
-        if (exportExecutor != null) exportExecutor.shutdownNow();
+        if (exportExecutor != null) exportExecutor.shutdown();
         super.onDestroy();
     }
 
-    private void sampleLoop() {
-        try {
-            while (active) {
+    // One sample in flight. Old workers and callbacks cannot restart a paused session.
+    private void requestSample(int session, boolean first) {
+        if (session != generation || isFinishing() || isDestroyed()) return;
+        executor.execute(new Runnable() {
+            @Override public void run() {
+                if (session != generation) return;
                 try {
-                    final DeviceMonitor.Snapshot snapshot = monitor.sample();
-                    mainHandler.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            render(snapshot);
-                        }
-                    });
-                } catch (Throwable t) {
-                    mainHandler.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            tvUpdated.setText("采样失败：" + t.getClass().getSimpleName());
-                        }
-                    });
-                }
-                try {
-                    Thread.sleep(SAMPLE_INTERVAL_MS);
-                } catch (InterruptedException e) {
-                    break;
+                    if (monitor == null) monitor = new DeviceMonitor(getApplicationContext());
+                    if (session != generation) return;
+                    if (first) monitor.breakContinuity();
+                    postSample(session, monitor.sample(), null);
+                } catch (Exception e) {
+                    postSample(session, null, e.getClass().getSimpleName());
                 }
             }
-        } finally {
-            sampling = false;
-        }
+        });
+    }
+
+    private void postSample(int session, DeviceMonitor.Snapshot snapshot, String error) {
+        if (session != generation) return;
+        mainHandler.post(new Runnable() {
+            @Override public void run() {
+                if (session != generation || isFinishing() || isDestroyed()) return;
+                if (snapshot != null) render(snapshot);
+                else tvUpdated.setText("采样失败：" + error);
+                mainHandler.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        requestSample(session, snapshot == null);
+                    }
+                }, SAMPLE_INTERVAL_MS);
+            }
+        });
     }
 
     private void render(DeviceMonitor.Snapshot s) {
         if (isFinishing() || isDestroyed()) return;
-        if (history.isEmpty() || history.get(history.size() - 1).timestampMs != s.timestampMs) {
-            history.add(s);
-            while (history.size() > MAX_HISTORY) history.remove(0);
-        }
-        tvHistory.setText("历史 " + history.size() + " 条（最多 " + MAX_HISTORY + "）");
-        SimpleDateFormat fmt = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
-        tvUpdated.setText("采样时间 " + fmt.format(new Date(s.timestampMs))
+        if (history.size() == MAX_HISTORY) history.removeFirst();
+        history.addLast(s);
+        samplesRendered++;
+        setChanged(tvHistory, "历史 " + history.size() + " 条（最多 " + MAX_HISTORY + "）");
+        tvUpdated.setText("采样时间 " + sampleTime.format(new Date(s.timestampMs))
                 + " · 间隔 " + s.sampleIntervalMs + " ms · 只读采集，不施加负载 · "
                 + (s.rootAssistAvailable
                 ? "Root 增强 " + s.rootFilesRead + " 项" : "非 Root 读取"));
-        if (history.size() == 1 || history.size() % 5 == 0) {
+        if (samplesRendered == 1 || samplesRendered % 5 == 0) {
             Log.i("HeatUpMonitor", "root=" + s.rootAssistAvailable + " files=" + s.rootFilesRead
                     + " cpuUtil=" + s.cpu.avgUtilPercent + " cpuSrc=" + s.cpu.sourceUtil
                     + " gpuFreq=" + s.gpu.curFreqHz + " gpuUtil=" + s.gpu.utilPercent
@@ -315,7 +320,7 @@ public class MonitorActivity extends Activity {
         String clusterText = clusters.length() == 0 ? "N/A" : clusters.toString();
         setRow(clustersRow, s.cpu.clusters.isEmpty() ? "N/A" : s.cpu.clusters.size() + " 个",
                 "来源: /sys/devices/system/cpu/cpufreq/policy*/scaling_cur_freq");
-        tvClusters.setText(clusterText);
+        setChanged(tvClusters, clusterText);
         setRow(coresRow, s.cpu.cores.isEmpty() ? "N/A" : s.cpu.cores.size() + " 核",
                 "来源: /proc/stat + /sys/devices/system/cpu/cpu*/cpufreq");
         StringBuilder cores = new StringBuilder();
@@ -329,7 +334,7 @@ public class MonitorActivity extends Activity {
                             ? " (" + shortReason(c.utilError) + ")" : "")
                     .append("  ").append(c.governor);
         }
-        tvCores.setText(cores.length() == 0 ? "N/A" : cores.toString());
+        setChanged(tvCores, cores.length() == 0 ? "N/A" : cores.toString());
 
         // GPU
         DeviceMonitor.GpuMetric g = s.gpu;
@@ -374,7 +379,8 @@ public class MonitorActivity extends Activity {
                     sys.memTotalKb / 1048576.0, sys.memUsedKb * 100.0 / sys.memTotalKb);
         }
         setRow(systemRows.get(0), mem, "来源: " + sourceWithError(sys.sourceMem, sys.memError));
-        String swap = sys.swapTotalKb <= 0 ? "N/A" : String.format(Locale.US, "%.2f / %.2f GB",
+        String swap = sys.swapTotalKb <= 0 || sys.swapFreeKb < 0 || sys.swapFreeKb > sys.swapTotalKb
+                ? "N/A" : String.format(Locale.US, "%.2f / %.2f GB",
                 (sys.swapTotalKb - sys.swapFreeKb) / 1048576.0, sys.swapTotalKb / 1048576.0);
         setRow(systemRows.get(1), swap, "来源: " + sys.sourceMem);
         setRow(systemRows.get(2), sys.thermalLabel, "来源: " + sourceWithError(sys.thermalSource, sys.thermalError));
@@ -400,7 +406,7 @@ public class MonitorActivity extends Activity {
                         .append(sensor.reason.length() > 0 ? " (" + sensor.reason + ")" : "");
             }
         }
-        tvThermalZones.setText(zones.length() == 0 ? "N/A" : zones.toString());
+        setChanged(tvThermalZones, zones.length() == 0 ? "N/A" : zones.toString());
     }
 
     private static String temp(float value) {
@@ -456,51 +462,45 @@ public class MonitorActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != REQUEST_EXPORT_JSON && requestCode != REQUEST_EXPORT_CSV) return;
         if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        if (history.isEmpty()) {
+            Toast.makeText(this, "监控历史已丢失，请重新采样后导出", Toast.LENGTH_SHORT).show();
+            return;
+        }
         final Uri uri = data.getData();
         final String format = requestCode == REQUEST_EXPORT_JSON ? "json" : "csv";
         final List<DeviceMonitor.Snapshot> copy = new ArrayList<DeviceMonitor.Snapshot>(history);
         final DeviceInspector inspector = monitor.getInspector();
-        final String content = "json".equals(format)
-                ? MonitorExporter.toJson(copy, inspector) : MonitorExporter.toCsv(copy, inspector);
-        exportExecutor.execute(new Runnable() {
-            @Override
-            public void run() {
-                OutputStream out = null;
-                try {
-                    out = getContentResolver().openOutputStream(uri, "w");
-                    if (out == null) throw new IllegalStateException("无法打开输出流");
-                    out.write(content.getBytes("UTF-8"));
-                    out.flush();
-                    final int count = copy.size();
-                    mainHandler.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (!isFinishing() && !isDestroyed()) {
-                                Toast.makeText(MonitorActivity.this,
-                                        "已导出 " + count + " 条监控记录（" + format.toUpperCase(Locale.US) + "）",
-                                        Toast.LENGTH_SHORT).show();
-                            }
-                        }
-                    });
-                } catch (Throwable t) {
-                    final String msg = t.getClass().getSimpleName() + ": " + t.getMessage();
-                    mainHandler.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (!isFinishing() && !isDestroyed()) {
-                                Toast.makeText(MonitorActivity.this, "导出失败: " + msg,
-                                        Toast.LENGTH_SHORT).show();
-                            }
-                        }
-                    });
-                } finally {
-                    if (out != null) {
-                        try {
-                            out.close();
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                }
+        final Context app = getApplicationContext();
+        exportExecutor.execute(exportTask(app, uri, format, copy, inspector));
+    }
+
+    private static Runnable exportTask(Context app, Uri uri, String format,
+                                       List<DeviceMonitor.Snapshot> copy, DeviceInspector inspector) {
+        return new Runnable() {
+            @Override public void run() {
+                export(app, uri, format, copy, inspector);
+            }
+        };
+    }
+
+    private static void export(Context app, Uri uri, String format,
+                               List<DeviceMonitor.Snapshot> copy, DeviceInspector inspector) {
+        String result;
+        try {
+            OutputStream stream = app.getContentResolver().openOutputStream(uri, "w");
+            if (stream == null) throw new IllegalStateException("无法打开输出流");
+            try (Writer out = new BufferedWriter(new OutputStreamWriter(stream, StandardCharsets.UTF_8))) {
+                if ("json".equals(format)) MonitorExporter.writeJson(copy, inspector, out);
+                else MonitorExporter.writeCsv(copy, inspector, out);
+            }
+            result = "已导出 " + copy.size() + " 条监控记录（" + format.toUpperCase(Locale.US) + "）";
+        } catch (Exception e) {
+            result = "导出失败: " + e.getClass().getSimpleName() + ": " + e.getMessage();
+        }
+        final String message = result;
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override public void run() {
+                Toast.makeText(app, message, Toast.LENGTH_SHORT).show();
             }
         });
     }

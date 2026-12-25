@@ -8,7 +8,11 @@ public final class RecoveryManager {
     private RecoveryManager() {
     }
 
-    public static RootController.Result recoverBlocking(Context context) {
+    static synchronized void recoverIfIdle(Context context) {
+        if (!HeatState.current.running) recoverBlocking(context);
+    }
+
+    public static synchronized RootController.Result recoverBlocking(Context context) {
         Context app = context.getApplicationContext();
         if (!RootStateManager.needsRecovery(app)) {
             return new RootController.Result(true, true, "无遗留状态", "");
@@ -27,7 +31,7 @@ public final class RecoveryManager {
             @Override
             public void run() {
                 try {
-                    recoverBlocking(app);
+                    recoverIfIdle(app);
                 } catch (Throwable t) {
                     Log.w("HeatUpRoot", "recoverAsync failed: " + t.getClass().getSimpleName());
                 }

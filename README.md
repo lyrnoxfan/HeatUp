@@ -1,4 +1,4 @@
-# 速热 HeatUp v2.1.2
+# 速热 HeatUp v2.2.0
 
 原生 Android 快速升温 / 压力测试工具：统一负载引擎驱动 CPU、GPU、网络、振动、扬声器、闪光灯与高亮屏幕，让手机快速发热；同时提供带来源与失败原因的只读设备监控、多轮中位数性能跑分，以及 JSON / CSV 数据导出。
 
@@ -12,7 +12,7 @@
 - **实时监控**：电池温度仪表盘、温度趋势、CPU/SoC 温度、系统热状态、运行时长、网络流量与限速；新增只读「设备监控」页，展示每核频率/利用率、cluster、GPU、电池电压/电流/功率/能量积分、内存、系统负载、热区列表及每项数据来源，读不到的项显示 N/A 并给出具体原因（如 `/proc/stat 无读取权限`）。已授予 Root 时自动启用只读 Root 增强读取，读取被 SELinux 限制的 `/proc/stat`、`/proc/loadavg`、`/proc/meminfo`、KGSL 频率/利用率/温度、电池电流/电压/温度，并在来源中标注 `(root)`。
 - **性能跑分**：CPU 单核 / 多核 / 持续、GPU 三组 EGL 离屏渲染配置（256²/64、512²/128、1024²/256）、内存顺序读写与随机访问、应用私有 cacheDir 存储顺序/随机 IO。支持 1 / 3 / 5 轮测试，输出中位数、最小值、最大值、波动率，并区分初始化耗时与正式测试耗时；不生成综合评分。
 - **数据导出**：跑分结果支持 JSON / CSV 导出；监控历史（最多 600 条）支持 JSON / CSV 导出；通过 Android Storage Access Framework（`ACTION_CREATE_DOCUMENT`）由用户选择保存位置，导出内容包含设备、系统版本、测试时间、单位与数据来源。
-- **自动停止**：最长运行 5 / 10 / 20 分钟或不限；电池温度保护 40–50°C 或关闭；系统热状态达到「严重」自动停止。
+- **启动预检与自动停止**：最长运行 5 / 10 / 20 分钟或不限；电池温度保护 40–50°C 或关闭。启用保护时，启动或应用配置前若已达阈值或读不到温度，则不启动负载；运行中连续 3 次超温或连续 3 次缺失读数即停止。系统热状态一旦采样达到「严重」或更高，无论是否启用电池温度保护都会停止。
 - **后台运行**：前台服务（Android 14+ 声明 `specialUse` 类型）+ WakeLock + 通知栏停止按钮；强光模式运行时会显示全屏白屏加热页。
 - **安全的 Root 性能模式**：仅把设备支持且存在的 CPU/GPU governor 切换为 `performance`，并可解除 ColorOS 对应用 cgroup 的冻结；**不停止 thermal-engine / thermal-hal、不禁用 thermal zone / cooling device、不关闭 GPU throttling、不修改热保护阈值与 min/max 频率限制**。每次运行保存独立状态文件，停止/异常/下次启动时自动恢复。
 
@@ -26,20 +26,20 @@
 
 ## 安装
 
-从 [Releases](../../releases) 下载 `HeatUp-v2.1.2.apk` 安装即可。
+从 [Releases](../../releases) 下载已发布的 APK。若要体验当前分支的改动，可按下方步骤自行构建。
 
 - 包名：`com.lyrnox.heatup`
 - 最低系统：Android 7.0（API 24）
-- 目标系统：Android 16（API 36），已在 Android 17（API 37）真机验证
+- 目标系统：Android 16（API 36）；历史版本真机记录见 [测试记录](docs/AUDIT.md)
 - 签名：APK Signature Scheme v2 + v3
 
 ## 使用
 
 1. 打开「速热」，选择强度模式（默认「极速」），按需调整「负载强度」。
 2. 在「负载模块」中开关 CPU、GPU、网络、振动、强光屏幕、扬声器、闪光灯、Root 性能模式；Root 状态会显示「未启用 / 授权中 / 生效 / 恢复待处理 / 失败原因」。
-3. 设置最长运行时间和温度保护，点击「开始升温」。
-4. 运行时通知栏显示电池温度、运行时长、网络流量与「停止升温」按钮。
-5. 顶部「监控 / 跑分」进入只读设备监控和性能跑分；监控页会累积历史，跑分页可选择时长、存储大小和轮数；两页均可导出 JSON / CSV。
+3. 至少选择一个有效负载（温和模式不启用 GPU，Root 性能模式本身不算负载）。设置时限和温度保护，点击「开始升温」。待机时主界面每 5 秒刷新温度，离开页面后暂停预览。
+4. 可在页面顶部取消启动或停止升温，也可使用强光页或通知栏的停止按钮。切换 Root 模式会先暂停负载，完成后重新预检；同一轮内切换网络模块或模式会保留累计下载量。
+5. 顶部「监控 / 跑分」进入只读设备监控和性能跑分。离开监控页时暂停采样，返回后重新建立 CPU 和功率基线，暂停期间不计入累计能量。两页均可后台导出 JSON / CSV。
 
 ## Root 性能模式与安全边界
 
@@ -109,15 +109,17 @@ MainActivity ── Intent ──> HeatService (前台服务)
 
 - JDK 17
 - Android SDK Platform 36（`android.jar`；脚本会优先选择 36，其次 35/34）
-- Android build-tools（`aapt2`、`dx`、`zipalign`、`apksigner`）
-- Python 3 + Pillow（仅重新生成图标时需要）
+- Android build-tools（`aapt2`、`dx` 或 `d8`、`zipalign`、`apksigner`）
+- Bash 4.4+、GNU coreutils、Python 3（生成版本信息；仅重新生成图标时需要 Pillow）
 
 ```sh
 export ANDROID_SDK_ROOT=/path/to/android-sdk
 ./build.sh
 ```
 
-脚本会优先读取环境变量 `ANDROID_SDK_ROOT` / `ANDROID_HOME`、`BUILD_TOOLS`、`ANDROID_JAR`、`AAPT2`、`JAVA_HOME`；若存在 `/opt/aapt2-new/aapt2-run` 则优先使用它（用于在旧 build-tools 环境中编译 API 36 资源）。构建前会把 `tools/heatup_root.sh` 复制到 `assets/` 并打入 APK。输出文件为 `dist/HeatUp-v2.1.2.apk`。
+脚本支持 `ANDROID_SDK_ROOT` / `ANDROID_HOME`、`BUILD_TOOLS`、`ANDROID_JAR`、`AAPT2`、`JAVA_HOME`；未指定 `AAPT2` 时优先使用 `/opt/aapt2-new/aapt2-run`（如存在）。构建前会把 `tools/heatup_root.sh` 复制到 `assets/` 并打入 APK。`tools/version.py` 从 `AndroidManifest.xml` 生成导出版本和 APK 文件名，当前输出 `dist/HeatUp-v2.2.0.apk`。
+
+签名沿用本地 `keystore/heatup.p12`。可用 `HEATUP_KEY_PASS` 传入对应口令，未设置时兼容旧版开发口令。新建发布密钥前请设置独立口令并妥善备份；修改环境变量不会修改已有密钥库的密码。
 
 重新生成桌面图标：
 
@@ -130,7 +132,8 @@ python3 tools/make_icons.py
 ```sh
 # JVM 核心测试：TrafficBudget 并发上限与无上限、ThermalClassifier、LoadSettings、
 # CpuBurner 启停/占空比、NetworkBurner 精确上限/限速/断网取消、
-# 快速重启线程泄漏、Benchmark 统计与 JSON/CSV 导出校验（121 项断言）
+# 快速重启线程泄漏、温度保护与启停、监控连续性、跑分精度与 JSON/CSV 导出
+# 找到 API 36 android.jar 或显式设置 ANDROID_JAR 时，额外校验 600 条模拟记录和写入失败
 ./tests/run_tests.sh
 
 # 真机 Root 脚本安全/恢复测试（需 uid 0；设备上复制 tools/ 与 tests/device_root_test.sh 到同一目录）

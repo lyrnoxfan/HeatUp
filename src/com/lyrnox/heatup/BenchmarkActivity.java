@@ -84,7 +84,7 @@ public class BenchmarkActivity extends Activity {
         setupListeners();
         updateChips();
         updateExportLabel();
-        handleAutoRun(getIntent());
+        if (savedInstanceState == null) handleAutoRun(getIntent());
     }
 
     private void handleAutoRun(Intent intent) {
@@ -319,13 +319,14 @@ public class BenchmarkActivity extends Activity {
     }
 
     private BenchmarkEngine.Listener listenerFor(final String target) {
+        final AtomicBoolean token = cancelled;
         return new BenchmarkEngine.Listener() {
             @Override
             public void onProgress(final String phase, final String detail) {
                 mainHandler.post(new Runnable() {
                     @Override
                     public void run() {
-                        if (isFinishing() || isDestroyed()) return;
+                        if (token != cancelled || token.get() || isFinishing() || isDestroyed()) return;
                         tvStatus.setText(phase + " · " + detail);
                     }
                 });
@@ -336,7 +337,7 @@ public class BenchmarkActivity extends Activity {
                 mainHandler.post(new Runnable() {
                     @Override
                     public void run() {
-                        showResult(target, result);
+                        if (token == cancelled) showResult(target, result);
                     }
                 });
             }
@@ -347,16 +348,17 @@ public class BenchmarkActivity extends Activity {
         if (isFinishing() || isDestroyed()) return;
         results.add(result);
         updateExportLabel();
+        String text = result.toText();
         if ("cpu".equals(target)) {
-            tvCpuResult.setText(result.toText());
+            tvCpuResult.setText(text);
             setCurve(sparkCpu, result);
         } else if ("gpu".equals(target)) {
-            tvGpuResult.setText(result.toText());
+            tvGpuResult.setText(text);
             setCurve(sparkGpu, result);
         } else if ("mem".equals(target)) {
-            tvMemResult.setText(result.toText());
+            tvMemResult.setText(text);
         } else if ("storage".equals(target)) {
-            tvStorageResult.setText(result.toText());
+            tvStorageResult.setText(text);
         }
         String status;
         if (result.success) {
@@ -367,7 +369,7 @@ public class BenchmarkActivity extends Activity {
             status = result.name + " 失败：" + result.error;
         }
         tvStatus.setText(status);
-        Log.i("HeatUpBench", result.toText());
+        Log.i("HeatUpBench", text);
     }
 
     private void updateExportLabel() {
@@ -411,7 +413,7 @@ public class BenchmarkActivity extends Activity {
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
-                            if (cancelled == token) {
+                            if (cancelled == token && !isFinishing() && !isDestroyed()) {
                                 running = false;
                                 btnBenchCancel.setVisibility(View.GONE);
                                 setButtonsAlpha(1.0f);
@@ -456,13 +458,16 @@ public class BenchmarkActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != REQUEST_EXPORT_JSON && requestCode != REQUEST_EXPORT_CSV) return;
         if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        if (results.isEmpty()) {
+            Toast.makeText(this, "本次结果已丢失，请重新测试后导出", Toast.LENGTH_SHORT).show();
+            return;
+        }
         final Uri uri = data.getData();
         final String format = requestCode == REQUEST_EXPORT_JSON ? "json" : "csv";
         final List<BenchmarkResult> copy = new ArrayList<BenchmarkResult>(results);
         exportExecutor.execute(new Runnable() {
             @Override
             public void run() {
-                OutputStream out = null;
                 try {
                     DeviceInspector inspector = DeviceInspector.inspect();
                     Map<String, String> device = new LinkedHashMap<String, String>();
@@ -481,10 +486,11 @@ public class BenchmarkActivity extends Activity {
                     String content = "json".equals(format)
                             ? BenchmarkExport.toJson(copy, device, now)
                             : BenchmarkExport.toCsv(copy, device, now);
-                    out = getContentResolver().openOutputStream(uri, "w");
-                    if (out == null) throw new IllegalStateException("无法打开输出流");
-                    out.write(content.getBytes("UTF-8"));
-                    out.flush();
+                    try (OutputStream out = getContentResolver().openOutputStream(uri, "w")) {
+                        if (out == null) throw new IllegalStateException("无法打开输出流");
+                        out.write(content.getBytes("UTF-8"));
+                        out.flush();
+                    }
                     final int count = copy.size();
                     mainHandler.post(new Runnable() {
                         @Override
@@ -507,13 +513,6 @@ public class BenchmarkActivity extends Activity {
                             }
                         }
                     });
-                } finally {
-                    if (out != null) {
-                        try {
-                            out.close();
-                        } catch (Throwable ignored) {
-                        }
-                    }
                 }
             }
         });
@@ -523,7 +522,8 @@ public class BenchmarkActivity extends Activity {
     protected void onDestroy() {
         cancelled.set(true);
         if (executor != null) executor.shutdownNow();
-        if (exportExecutor != null) exportExecutor.shutdownNow();
+        if (exportExecutor != null) exportExecutor.shutdown();
+        mainHandler.removeCallbacksAndMessages(null);
         super.onDestroy();
     }
 }
